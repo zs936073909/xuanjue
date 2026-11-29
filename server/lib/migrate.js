@@ -33,6 +33,10 @@ export async function runStartupMigrations(log) {
   const sql = fs.readFileSync(SCHEMA_URL, 'utf8');
   const client = await pool.connect();
   try {
+    // 给锁等待与语句执行都设上限：避免某个旧实例持有咨询锁、或 Neon 冷启动极慢时，
+    // 迁移无限等待导致端口迟迟不监听，最终整次部署被健康检查判失败、线上继续跑旧版本。
+    await client.query("set lock_timeout = '15s'");
+    await client.query("set statement_timeout = '180s'");
     // 会话级咨询锁：跨语句有效，能真正挡住并发启动（事务级锁在隐式事务里会立刻释放）
     await client.query('select pg_advisory_lock($1)', [LOCK_KEY]);
     try {
