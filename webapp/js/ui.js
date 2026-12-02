@@ -2050,9 +2050,21 @@ async function askCloud() {
     if (ensured.registered) credentialModal(ensured.s, true);
     setChatStatus(true, '已连接');
     const history = getChat().slice(-20).map(m => ({ role: m.role, content: m.content }));
+    // 向量知识库：用最近一条用户提问检索古籍，作为参考注入（失败静默）
+    let ragBlock = '';
+    try {
+      const lastUser = [...history].reverse().find(m => m.role === 'user');
+      if (lastUser && typeof ClassicLibrary.searchVector === 'function') {
+        const rag = await ClassicLibrary.searchVector(String(lastUser.content || '').slice(0, 300), { k: 4 });
+        if (rag && rag.length) {
+          ragBlock = '\n\n# 参考古籍（语义检索结果，供解释时参考，非盘面事实，不相关则忽略）\n' +
+            rag.map((p, i) => `## 参考 ${i + 1}\n[${p.book || ''}·${p.chapter || ''}] ${String(p.text || '').replace(/\s+/g, ' ')}`).join('\n');
+        }
+      }
+    } catch (e) { /* 检索失败不影响对话 */ }
     const j = await Cloud.req('/v1/ai/chat', {
       method: 'POST',
-      body: { messages: [{ role: 'system', content: buildMingSystem() }].concat(history), scene: 'lifetime' }
+      body: { messages: [{ role: 'system', content: buildMingSystem() + ragBlock }].concat(history), scene: 'lifetime' }
     });
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
@@ -2253,10 +2265,22 @@ async function askRtCloud() {
     if (ensured.registered) credentialModal(ensured.s, true);
     setRtStatus(true, '已连接');
     const history = getRtChat().slice(-20).map(m => ({ role: m.role, content: m.content }));
+    // 向量知识库：用最近一条用户提问检索古籍，作为「参考」注入系统提示（失败静默，不阻塞对话）
+    let ragBlock = '';
+    try {
+      const lastUser = [...history].reverse().find(m => m.role === 'user');
+      if (lastUser && typeof ClassicLibrary.searchVector === 'function') {
+        const rag = await ClassicLibrary.searchVector(String(lastUser.content || '').slice(0, 300), { k: 4 });
+        if (rag && rag.length) {
+          ragBlock = '\n\n# 参考古籍（语义检索结果，供解释时参考，非盘面事实，不相关则忽略）\n' +
+            rag.map((p, i) => `## 参考 ${i + 1}\n[${p.book || ''}·${p.chapter || ''}] ${String(p.text || '').replace(/\s+/g, ' ')}`).join('\n');
+        }
+      }
+    } catch (e) { /* 检索失败不影响对话 */ }
     // scene 交给服务端按场景补默认档位/采样参数（见 server/lib/scene.js）
     const j = await Cloud.req('/v1/ai/chat', {
       method: 'POST',
-      body: { messages: [{ role: 'system', content: buildRtSystem() }].concat(history), scene: 'realtime' }
+      body: { messages: [{ role: 'system', content: buildRtSystem() + ragBlock }].concat(history), scene: 'realtime' }
     });
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
