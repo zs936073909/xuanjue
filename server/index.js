@@ -14,6 +14,7 @@ import { registerAuth } from './routes/auth.js';
 import { registerSync } from './routes/sync.js';
 import { registerMe } from './routes/me.js';
 import { registerAI } from './routes/ai.js';
+import { registerKb } from './routes/kb.js';
 import { registerAdmin } from './routes/admin.js';
 import { getEnv, assertEnv } from './lib/env.js';
 import { runStartupMigrations } from './lib/migrate.js';
@@ -369,6 +370,7 @@ self.addEventListener('activate', (event) => {
   await app.register(registerSync, { prefix: '/v1/sync' });
   await app.register(registerMe, { prefix: '/v1' });
   await app.register(registerAI, { prefix: '/v1/ai' });
+  await app.register(registerKb, { prefix: '/v1/kb' });
   await app.register(registerAdmin, { prefix: '/v1/admin' });
 
   return app;

@@ -12,6 +12,10 @@ android/*.iml
 android/*.jks
 .idea/
 
+# 知识库向量化中间缓存（可重跑生成，不入库；索引本体 index.json / vectors.i8 要入库）
+data/kb/.cache-*.jsonl
+data/kb/*.tmp
+
 # 备份
 *.backup.json
 

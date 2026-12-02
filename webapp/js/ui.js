@@ -2321,15 +2321,29 @@ function paintClassicsBody() {
 
   // 检索模式
   if (clsState.q) {
+    const q = clsState.q;
     let hits = [];
-    try { hits = ClassicLibrary.search({ shushu: clsState.cat || undefined, query: clsState.q, limit: 40 }) || []; } catch (e) { hits = []; }
-    if (!hits.length) { body.innerHTML = '<div class="empty"><div class="e-t">没有检到相关段落</div><div class="e-d">换个关键词试试，或换一个法门分类。</div></div>'; return; }
-    body.innerHTML = hits.map(p =>
-      '<div class="passage"><div class="p-cite">' + esc(ClassicLibrary.formatCitation(p)) + '</div>' +
-      '<div class="p-text">' + esc(p.text) + '</div>' +
-      (p.comment ? '<div class="p-comment">' + esc(p.comment) + '</div>' : '') +
-      ((p.tags || []).length ? '<div class="p-tags">' + p.tags.slice(0, 5).map(t => '<span class="p-tag">' + esc(t) + '</span>').join('') + '</div>' : '') +
-      '</div>').join('');
+    try { hits = ClassicLibrary.search({ shushu: clsState.cat || undefined, query: q, limit: 40 }) || []; } catch (e) { hits = []; }
+    const paint = (list, semantic) => {
+      if (clsState.q !== q) return;
+      if (!list.length) {
+        body.innerHTML = '<div class="empty"><div class="e-t">没有检到相关段落</div><div class="e-d">换个关键词试试，或换一个法门分类。</div></div>';
+        return;
+      }
+      body.innerHTML = (semantic ? '<div class="p-cite" style="margin-bottom:10px">语义检索 · 向量知识库</div>' : '') + list.map(p =>
+        '<div class="passage"><div class="p-cite">' + esc(ClassicLibrary.formatCitation(p)) + '</div>' +
+        '<div class="p-text">' + esc(p.text) + '</div>' +
+        (p.comment ? '<div class="p-comment">' + esc(p.comment) + '</div>' : '') +
+        ((p.tags || []).length ? '<div class="p-tags">' + p.tags.slice(0, 5).map(t => '<span class="p-tag">' + esc(t) + '</span>').join('') + '</div>' : '') +
+        '</div>').join('');
+    };
+    // 先出本地关键词结果，向量检索成功后再无缝替换（分类筛选下保持关键词，避免跨类混入）
+    paint(hits, false);
+    if (!clsState.cat && typeof ClassicLibrary.searchVector === 'function') {
+      ClassicLibrary.searchVector(q, { k: 20 }).then(vec => {
+        if (vec && vec.length) paint(vec, true);
+      }).catch(() => {});
+    }
     return;
   }
   // 单本阅读

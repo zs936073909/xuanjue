@@ -456,6 +456,50 @@
     Object.keys(_metaByTitle).forEach(k => delete _metaByTitle[k]);
   }
 
+  /**
+   * 语义检索（向量知识库，走服务端 /v1/kb/search）。
+   * 未登录、离线、服务端未配置嵌入 Key 或索引缺失时返回 null，调用方回退到本地关键词检索。
+   * @param {string} query 自然语言查询
+   * @param {{k?:number}} [opts]
+   * @returns {Promise<Array|null>}
+   */
+  async function searchVector(query, opts) {
+    const q = String(query || '').trim();
+    if (!q) return null;
+    const k = (opts && opts.k) || 5;
+    const g = _env();
+    try {
+      let data = null;
+      if (g.Cloud && typeof g.Cloud.req === 'function') {
+        data = await g.Cloud.req('/v1/kb/search', { method: 'POST', body: { query: q, k } });
+      } else if (typeof g.fetch === 'function') {
+        const r = await g.fetch('/v1/kb/search', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ query: q, k })
+        });
+        if (!r.ok) return null;
+        data = await r.json();
+      } else {
+        return null;
+      }
+      if (!data || !data.ok || !Array.isArray(data.results) || !data.results.length) return null;
+      return data.results.map((x) => ({
+        id: x.id,
+        book: x.book || '',
+        chapter: x.chapter || '',
+        text: x.text || '',
+        comment: x.comment || '',
+        scenario: x.scenario || '',
+        tags: Array.isArray(x.tags) ? x.tags : [],
+        source: x.source || '',
+        score: x.score
+      })).filter((p) => p.text);
+    } catch (e) {
+      return null;
+    }
+  }
+
   global.ClassicLibrary = {
     loadIndex,
     loadBook,
@@ -463,6 +507,7 @@
     getBookList,
     getBooksByShushu,
     search,
+    searchVector,
     searchInBook,
     extractBoardFeatures,
     formatCitation,

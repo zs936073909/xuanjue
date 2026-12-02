@@ -42,6 +42,15 @@ services:
         generateValue: true
       - key: AI_KEY_MASTER
         generateValue: true
+      # ---- 向量知识库（古籍语义检索）：Key 不入库，在 Render 后台填 ----
+      # 换模型（如开通 qwen3.7-text-embedding-flash 后）需要重跑：
+      #   EMBEDDING_API_KEY=... EMBEDDING_MODEL=qwen3.7-text-embedding-flash node server/scripts/kb-embed.mjs
+      - key: EMBEDDING_BASE_URL
+        value: https://maas.qianwenaiapi.com/compatible-mode/v1
+      - key: EMBEDDING_MODEL
+        value: text-embedding-v4
+      - key: EMBEDDING_API_KEY
+        sync: false
       # ---- 连接串：部署时提示填写（sync:false 不入库、不进 Git）----
       - key: DATABASE_URL
         sync: false

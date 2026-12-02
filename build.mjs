@@ -164,6 +164,9 @@ async function buildWww() {
     if (fs.existsSync(s)) copyFile(s, path.join(WWW, f));
   }
   await copyJsToWww();
+  // 向量索引只在服务端使用（server/lib/kb.mjs 直接读仓库根 data/kb），
+  // 不进 www / APK，避免把 11MB 向量无谓地打进安装包与离线缓存。
+  fs.rmSync(path.join(WWW, 'data', 'kb'), { recursive: true, force: true });
   const assets = generateSw();
   checkDrift(assets);
   const total = walkFiles(WWW, '', []).reduce((n, r) => n + fs.statSync(path.join(WWW, r)).size, 0);
@@ -228,6 +231,7 @@ function buildXhs() {
     if (fs.existsSync(s)) copyFile(s, path.join(XHS_DIST, f));
   }
   fs.writeFileSync(path.join(XHS_DIST, 'index.html'), containerIndexHtml());
+  fs.rmSync(path.join(XHS_DIST, 'data', 'kb'), { recursive: true, force: true });
   return copyJsForXhs();
 }
 

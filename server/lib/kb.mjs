@@ -1,0 +1,153 @@
+// kb.mjs — 向量知识库的加载与检索（服务端）
+//
+// 索引文件（由 scripts/kb-embed.mjs 生成，随仓库发布）：
+//   data/kb/index.json   { model, dim, metric, count, builtAt, ids: [...] }
+//   data/kb/vectors.i8   count × dim 的 int8 行主序（每行已按 L2 归一化后量化）
+// 正文不重复存储：按 id 从 data/classics/**/*.json 读取，避免 12MB 文本双份入库。
+//
+// 检索为暴力扫描 + 点积：1 万段 × 1024 维 ≈ 1 千万次乘加，单次查询 10ms 量级，
+// 对当前规模足够；后续要扩到十万段再换 ANN 索引（如 HNSW）。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { embedTexts, embeddingConfigured } from './embed.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DATA = path.resolve(HERE, '../../data');
+const KB_DIR = path.join(DATA, 'kb');
+const INDEX_FILE = path.join(KB_DIR, 'index.json');
+const VEC_FILE = path.join(KB_DIR, 'vectors.i8');
+
+let _state = null; // { meta, buf, passages: Map, ready, error }
+
+function loadPassages() {
+  const map = new Map();
+  const roots = fs.existsSync(path.join(DATA, 'classics')) ? [path.join(DATA, 'classics')] : [];
+  for (const root of roots) {
+    const stack = [root];
+    while (stack.length) {
+      const dir = stack.pop();
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) { stack.push(p); continue; }
+        if (!e.name.endsWith('.json')) continue;
+        try {
+          const d = JSON.parse(fs.readFileSync(p, 'utf8'));
+          (d.passages || []).forEach((ps) => {
+            if (ps && ps.id) map.set(ps.id, {
+              id: ps.id,
+              book: ps.book || d.title || '',
+              chapter: ps.chapter || '',
+              scenario: ps.scenario || '',
+              tags: ps.tags || [],
+              text: ps.text || '',
+              comment: ps.comment || '',
+              source: ps.source || ''
+            });
+          });
+        } catch { /* 单个文件坏了不影响整体 */ }
+      }
+    }
+  }
+  return map;
+}
+
+/** 懒加载索引；失败时返回 {ok:false, reason} 而不抛错。 */
+export function kbStatus() {
+  if (_state) return _state;
+  const st = { ok: false, ready: false, reason: '', meta: null, buf: null, passages: null };
+  _state = st;
+  try {
+    if (!embeddingConfigured()) { st.reason = 'embedding_key_missing'; return st; }
+    if (!fs.existsSync(INDEX_FILE) || !fs.existsSync(VEC_FILE)) { st.reason = 'index_missing'; return st; }
+    const meta = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf8'));
+    const buf = fs.readFileSync(VEC_FILE);
+    const expect = meta.count * meta.dim;
+    if (!meta.count || !meta.dim || buf.length !== expect) {
+      st.reason = 'index_corrupt';
+      return st;
+    }
+    st.meta = meta;
+    st.buf = buf;
+    st.passages = loadPassages();
+    st.ready = true;
+    st.ok = true;
+    return st;
+  } catch (e) {
+    st.reason = 'index_load_failed';
+    st.error = e.message;
+    return st;
+  }
+}
+
+function quantize(vec) {
+  const n = vec.length;
+  let norm = 0;
+  for (let i = 0; i < n; i++) norm += vec[i] * vec[i];
+  norm = Math.sqrt(norm) || 1;
+  const q = new Int8Array(n);
+  for (let i = 0; i < n; i++) {
+    q[i] = Math.max(-127, Math.min(127, Math.round((vec[i] / norm) * 127)));
+  }
+  return q;
+}
+
+/**
+ * 向量检索。
+ * @param {string} query 自然语言查询（问事原话 + 盘面特征拼接）
+ * @param {{k?:number, categories?:string[], minScore?:number}} opts
+ */
+export async function searchKb(query, opts = {}) {
+  const st = kbStatus();
+  if (!st.ready) return { ok: false, reason: st.reason, results: [] };
+  const q = String(query || '').trim();
+  if (!q) return { ok: true, results: [], model: st.meta.model };
+  const k = Math.max(1, Math.min(20, opts.k || 5));
+
+  const vecs = await embedTexts([q], { model: st.meta.model });
+  const qv = quantize(vecs[0]);
+  const { dim } = st.meta;
+  if (qv.length !== dim) return { ok: false, reason: 'dim_mismatch', results: [] };
+
+  const buf = st.buf;
+  const count = st.meta.count;
+  const ids = st.meta.ids;
+  // 归一化到 int8 后，cosine ≈ dot / 127²
+  const scale = 1 / (127 * 127);
+  const top = [];
+  for (let r = 0; r < count; r++) {
+    const off = r * dim;
+    let s = 0;
+    for (let i = 0; i < dim; i++) s += qv[i] * buf.readInt8(off + i);
+    const score = s * scale;
+    if (top.length < k) {
+      top.push({ i: r, score });
+      top.sort((a, b) => a.score - b.score);
+    } else if (score > top[0].score) {
+      top[0] = { i: r, score };
+      top.sort((a, b) => a.score - b.score);
+    }
+  }
+
+  const results = top.reverse()
+    .filter((t) => t.score >= (opts.minScore === undefined ? 0.15 : opts.minScore))
+    .map((t) => {
+      const id = ids[t.i];
+      const p = st.passages.get(id) || { id };
+      return {
+        id,
+        book: p.book || '',
+        chapter: p.chapter || '',
+        scenario: p.scenario || '',
+        text: p.text || '',
+        comment: p.comment || '',
+        tags: p.tags || [],
+        source: p.source || '',
+        score: Math.round(t.score * 1000) / 1000
+      };
+    })
+    .filter((r) => r.text);
+
+  return { ok: true, results, model: st.meta.model, count };
+}

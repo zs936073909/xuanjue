@@ -2925,7 +2925,13 @@
           a.shushu.forEach(s=>{if(!shuNames.includes(s))shuNames.push(s);});
         }
         const q=[a.bg.questionType,a.bg.title,a.bg.desc].filter(Boolean).join(' ');
-        const ragPassages=ClassicLibrary.search({shushu:shuNames,query:q,board_features:features,limit:5});
+        // 先走向量知识库（服务端 /v1/kb/search）；未配置/离线/失败时回退到本地关键词检索
+        const vectorQuery=(q+' '+(features||[]).slice(0,24).join(' ')).trim();
+        let ragPassages=null;
+        try{ ragPassages=await ClassicLibrary.searchVector(vectorQuery,{k:5}); }catch(e){}
+        if(!ragPassages||!ragPassages.length){
+          ragPassages=ClassicLibrary.search({shushu:shuNames,query:q,board_features:features,limit:5});
+        }
         // 保存到全局状态，供依据来源面板渲染
         state.currentRagPassages=ragPassages;
         userPrompt=AI.appendClassicsToPrompt(userPrompt,ragPassages);
