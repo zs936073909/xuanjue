@@ -1,0 +1,51 @@
+{
+  "name": "xuanjue-desktop",
+  "version": "1.6.0",
+  "private": true,
+  "description": "玄决 · 电脑端（Electron 壳，界面与云端能力与网页端同源）",
+  "main": "main.js",
+  "author": "xuanjue",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "cn.xuanjue.desktop",
+    "productName": "玄决",
+    "artifactName": "xuanjue-v${version}-win-x64.${ext}",
+    "files": [
+      "main.js",
+      "package.json",
+      "build/icon.ico"
+    ],
+    "extraResources": [
+      {
+        "from": "../webapp",
+        "to": "webapp"
+      }
+    ],
+    "directories": {
+      "output": "../releases/desktop",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png"
+    },
+    "portable": {
+      "artifactName": "xuanjue-v${version}-win-x64-portable.exe"
+    }
+  }
+}

@@ -18,7 +18,8 @@
     "test": "node test_core.js && node test_calendar.js && node test-daliuren.js && node test-ziwei-bazi.js && node test_ai_proxy.js && node test_decision.js && node test_dom.mjs && node test_webapp_dom.mjs && node test_engines_sync.mjs",
     "cap:sync": "npm run build:www && cap sync",
     "cap:open": "cap open android",
-    "android:build": "npm run build:www && cap sync android && cd android && ./gradlew assembleDebug"
+    "android:build": "npm run build:www && cap sync android && cd android && ./gradlew assembleDebug",
+    "desktop:pack": "cd desktop && npm run pack"
   },
   "dependencies": {
     "@capacitor/android": "^6.1.2",

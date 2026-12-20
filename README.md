@@ -40,11 +40,13 @@
 
 **安卓手机直接安装**（无需电脑、无需编译）：
 
-前往 [Releases 页面](https://github.com/zs936073909/xuanjue/releases)，下载最新的 `app-debug.apk`，传输到手机后点击安装。
+前往 [Releases 页面](https://github.com/zs936073909/xuanjue/releases)，下载最新的 `xuanjue-v1.6.0.apk`，传输到手机后点击安装。
 
 **安装前需开启**：手机设置 → 安全/应用管理 → 允许「安装未知来源应用」。
 
-> 首次安装可能提示"风险应用"（debug 签名），确认继续即可。
+**Windows 电脑端**：
+
+前往 [Releases 页面](https://github.com/zs936073909/xuanjue/releases)，下载 `xuanjue-v1.6.0-win-x64-portable.exe`，双击即可运行（免安装绿色版）。桌面端内置本机静态服务与云端 `/v1/*` 代理：离线也能排盘、查档案，联网后 AI 问答与云同步照常可用。
 
 网页端由 `server/` 托管 `webapp/`，手机与桌面访问同一套自适应界面。
 
@@ -73,6 +75,7 @@ server/            静态托管 + AI 代理（Render）
 www/               Capacitor 打包源，构建 APK 用
 data/              典籍与城市经度库
 android/           Capacitor Android 工程
+desktop/           Electron 桌面壳（打包 Windows 便携 EXE）
 ```
 
 ## 测试

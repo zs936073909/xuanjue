@@ -21,6 +21,7 @@ data/kb/*.tmp
 
 # 构建产物
 release/
+releases/desktop/
 assets/
 # web 端真实素材（塔罗牌图 / 铜钱图）随站点发布，不属于构建产物
 !webapp/assets/
