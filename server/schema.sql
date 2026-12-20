@@ -187,7 +187,8 @@ create table if not exists audit_log (
   ts            timestamptz not null default now()
 );
 create index if not exists audit_log_user_ts on audit_log(user_id, ts desc);
-create index if not exists audit_log_target_ts on audit_log(target_id, ts desc);
+-- 注意：target_id 的索引必须等下方 alter table 补列之后再建，否则老库这里会报
+-- 「column target_id does not exist」并中断整段 schema（后续 ai_keys 迁移全没跑）。
 
 -- ============ 管理员账号（独立用户名密码体系） ============
 -- 与「同步令牌」是两套独立的体系：管理员进的是后台，用户进的是 App。
@@ -214,6 +215,18 @@ begin
   if exists (select 1 from pg_constraint where conname = 'audit_log_user_id_fkey') then
     alter table audit_log drop constraint audit_log_user_id_fkey;
   end if;
+  -- 清理历史孤儿行：早期把管理员 id 混塞进 user_id（不在 users 表里），
+  -- 直接 add constraint 会外键校验失败并中断整段 schema，导致后续 ai_keys 加密列等迁移全部没跑。
+  -- 能对上管理员表的迁到 admin_id，其余置空 —— 保留审计行，不丢痕迹。
+  update audit_log a
+     set admin_id = a.user_id, user_id = null
+   where a.user_id is not null
+     and not exists (select 1 from users u where u.id = a.user_id)
+     and exists (select 1 from admins ad where ad.id = a.user_id);
+  update audit_log a
+     set user_id = null
+   where a.user_id is not null
+     and not exists (select 1 from users u where u.id = a.user_id);
   if not exists (select 1 from pg_constraint where conname = 'audit_log_user_id_setnull_fkey') then
     alter table audit_log
       add constraint audit_log_user_id_setnull_fkey
