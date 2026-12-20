@@ -46,6 +46,7 @@
     },
     "portable": {
       "artifactName": "xuanjue-v${version}-win-x64-portable.exe"
-    }
+    },
+    "compression": "normal"
   }
 }
