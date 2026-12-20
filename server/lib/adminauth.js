@@ -32,16 +32,31 @@ export async function verifyPassword(password, hash, salt) {
 }
 
 /**
- * 管理员密码长度校验。
- * 【2026-10 站长决策】允许中文、且允许较短口令（站长指定「土豆」这类好记口令）。
- * 长度下限降到 2 —— 但请注意：管理员能控制所有账号、看所有明文，
- * 短口令即便有登录限速也有被爆破风险，正式对外建议用 ≥10 位强口令，
- * 之后可 `node scripts/admin-init.mjs --reset` 改强。
- * 防爆破靠登录限速 + 连续失败锁定（见 throttleAdminLogin / 登录路由），不只靠长度。
+ * 登录路径的口令校验：只限长，不限强度。
+ * 为什么不限下限：存量口令可能是站长早先设的短口令（如「土豆」），登录时再校验强度
+ *   只会把「本来能登的人」挡在门外 —— 强度问题该在**设置口令时**解决，而不是在登录时惩罚。
+ * 为什么必须限长：scrypt 是内存硬函数，喂它一个 1MB 的字符串就是一次免费的自助 DoS。
+ * 防爆破靠登录限速 + 连续失败锁定（见 throttleAdminLogin / 登录路由）。
  */
-export function assertAdminPassword(v) {
+export function assertLoginPassword(v) {
   const s = typeof v === 'string' ? v : '';
-  if (s.length < 2 || s.length > 200) {
+  if (s.length > 200) {
+    const e = new Error('password_too_long');
+    e.statusCode = 400;
+    throw e;
+  }
+  return s;
+}
+
+/**
+ * 新建 / 重置管理员口令：≥12 位。
+ * 管理员能控制所有账号、读所有明文数据、代登任意用户 —— 这是全站最高权限，
+ * 短口令在这里不是「个人偏好」而是全站风险。允许中文（按字符计长），
+ * 想用好记的中文短语也可以，够长就行。
+ */
+export function assertNewAdminPassword(v) {
+  const s = typeof v === 'string' ? v : '';
+  if (s.length < 12 || s.length > 200) {
     const e = new Error('password_too_weak');
     e.statusCode = 400;
     throw e;

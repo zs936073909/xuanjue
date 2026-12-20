@@ -444,6 +444,9 @@
   function setProfile(p){
     const lock=getLockState();
     const merged=Object.assign(getProfile(),p);
+    // updatedAt 供云同步按时间合并：本地改过生辰后，远端旧值不该再覆盖回来
+    // （云端 merge 直接把远端 profile 灌进来时必须保留它自己的时间戳，所以这里只在调用方没给时盖章）
+    if(!p||p.updatedAt===undefined)merged.updatedAt=Date.now();
     if(lock.localEncrypt && lock.appLock && _sessionPin){
       write(KEY_PROFILE+'_enc',xorObfuscate(JSON.stringify(merged),pinHash(_sessionPin)));
       _ls.removeItem(KEY_PROFILE);
@@ -460,10 +463,12 @@
     const settingsOut=Object.assign({},s,{aiApiKey:s.aiExportKey?s.aiApiKey:''});
     const cases=read(KEY_CASES,[]);
     return{
-      app:'玄决',version:'1.0.1',
+      app:'玄决',version:'1.0.1', // 备份格式版本（与 App 版本各自演进：只有改了备份结构才动它）
       exportedAt:new Date().toISOString(),
       caseCount:cases.length,
       cases,
+      // AI 多轮对话历史：此前漏导，换机/清数据后追问上下文全丢
+      chats:read(KEY_CHATS,{}),
       settings:settingsOut,
       profile:getProfile(),
       important:read(KEY_IMPORTANT,[])
@@ -480,6 +485,70 @@
   ];
   // 导入备份：按 case.id 去重，已存在则覆盖，不存在则新增
   // 返回 {added, updated, total}：added 新增数、updated 覆盖数、total 导入后总数
+  //
+  // 【安全】备份文件是「外部输入」：它可能来自别人分享、网盘、邮件附件。
+  // 除了 settings 已走白名单，profile 与 important 也必须逐字段收敛 ——
+  // 之前 important 是整数组直接落盘，而渲染端（app.js pageImportant）把
+  // it.id / it.date 直接拼进 innerHTML，于是一份构造过的备份就能在
+  // 「我的 → 重要日期」里执行任意脚本（存储型 XSS），在 APK 里还能读到 API Key。
+  const IMPORTANT_FIELDS=['id','name','date','note','lunar','leap','repeat','updatedAt'];
+  const DATE_RE=/^\d{4}-\d{2}-\d{2}$/;
+  function sanitizeImportant(list){
+    const out=[];
+    list.forEach(it=>{
+      if(!it||typeof it!=='object')return;
+      const id=typeof it.id==='string'?it.id:'';
+      if(!id||id.length>64||['__proto__','constructor','prototype'].includes(id))return;
+      // 日期是排序键（listImportant 用 date.localeCompare）与 daysUntil 的输入，必须是 YYYY-MM-DD
+      if(typeof it.date!=='string'||!DATE_RE.test(it.date))return;
+      const clean={};
+      IMPORTANT_FIELDS.forEach(k=>{
+        const v=it[k];
+        if(v===undefined||v===null)return;
+        if(k==='id'||k==='date'){clean[k]=v;return;}
+        if(k==='lunar'||k==='leap'){clean[k]=!!v;return;}
+        if(k==='repeat'){clean[k]=v==='year'?'year':'';return;}
+        if(k==='updatedAt'){clean[k]=Number(v)||0;return;}
+        clean[k]=String(v).slice(0,200);
+      });
+      out.push(clean);
+    });
+    return out;
+  }
+  // AI 对话历史白名单：线程 id 与消息角色/内容逐项收敛（备份是外部输入）
+  const CHAT_ROLES=['user','assistant','system'];
+  function sanitizeChats(obj){
+    const out={};
+    if(!obj||typeof obj!=='object'||Array.isArray(obj))return out;
+    Object.keys(obj).forEach(tid=>{
+      if(typeof tid!=='string'||!tid||tid.length>64||['__proto__','constructor','prototype'].includes(tid))return;
+      const arr=obj[tid];
+      if(!Array.isArray(arr))return;
+      const msgs=[];
+      arr.forEach(m=>{
+        if(!m||typeof m!=='object')return;
+        if(!CHAT_ROLES.includes(m.role))return;
+        if(typeof m.content!=='string')return;
+        const clean={role:m.role,content:m.content.slice(0,20000),ts:Number(m.ts)||0};
+        if(m.ctx===true)clean.ctx=true;
+        msgs.push(clean);
+      });
+      if(msgs.length)out[tid]=msgs;
+    });
+    return out;
+  }
+  const PROFILE_FIELDS=['nick','birth','gender','place','nianming','updatedAt'];
+  function sanitizeProfile(p){
+    if(!p||typeof p!=='object')return null;
+    const clean={};
+    PROFILE_FIELDS.forEach(k=>{
+      const v=p[k];
+      if(v===undefined||v===null)return;
+      if(k==='updatedAt'){clean[k]=Number(v)||0;return;}
+      clean[k]=String(v).slice(0,200);
+    });
+    return clean;
+  }
   function importBackup(obj){
     if(!obj||obj.app!=='玄决')throw new Error('备份文件格式不正确');
     if(!Array.isArray(obj.cases))throw new Error('备份文件 cases 字段缺失或非数组');
@@ -497,8 +566,15 @@
       if(idx>=0){cur[idx]=c;updated++;}else{cur.push(c);added++;}
     });
     write(KEY_CASES,cur);
-    if(obj.profile)setProfile(obj.profile);
-    if(Array.isArray(obj.important))write(KEY_IMPORTANT,obj.important);
+    if(obj.profile){const sp=sanitizeProfile(obj.profile);if(sp)setProfile(sp);}
+    if(Array.isArray(obj.important))write(KEY_IMPORTANT,sanitizeImportant(obj.important));
+    // 对话历史：备份里有的线程覆盖本机同 id 线程，本机其余线程保留
+    if(obj.chats&&typeof obj.chats==='object'){
+      const cleanChats=sanitizeChats(obj.chats);
+      const curChats=read(KEY_CHATS,{});
+      Object.keys(cleanChats).forEach(tid=>{curChats[tid]=cleanChats[tid];});
+      write(KEY_CHATS,curChats);
+    }
     if(obj.settings){
       const curS=getSettings();
       // 仅白名单字段导入；安全开关不通过备份恢复
@@ -534,7 +610,14 @@
     return{caseCount:cases.length,sizeBytes,sizeText};
   }
   function clearAll(){rm(KEY_CASES);}
-  function clearEverything(){rm(KEY_CASES);rm(KEY_SETTINGS);rm(KEY_PROFILE);}
+  // 「清空全部本机数据」必须真的清空：之前只删了案例/设置/个人信息，
+  // AI 对话历史（含提问原文）、重要日期、应用锁与提醒状态都留着 ——
+  // 与「所有数据默认保存在本机，可导出与清除」的承诺不符。
+  function clearEverything(){
+    rm(KEY_CASES);rm(KEY_SETTINGS);rm(KEY_PROFILE);rm(KEY_PROFILE+'_enc');
+    rm(KEY_CHATS);rm(KEY_IMPORTANT);rm(KEY_REMIND_STATE);rm(KEY_LOCK);
+    _sessionPin='';
+  }
 
   // 同意声明
   function isAgreed(){return _ls.getItem(KEY_AGREE)==='1';}

@@ -47,14 +47,21 @@ export async function build() {
   });
 
   // 容错的 JSON 解析器：空 body（如 DELETE /v1/me）不再报 400，
-  // 非 JSON 内容也能给出干净的 400 而不是 500
+  // 非 JSON 内容也能给出干净的 400 而不是 500。
+  // 自定义解析器会绕过 fastify 内置的 secure-json-parse，因此这里自己补上
+  // 原型污染防护：丢弃 __proto__ / constructor / prototype 键，
+  // 否则一份带 "__proto__" 的同步 payload 就能改到 Object.prototype。
+  const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
   app.addContentTypeParser(
     'application/json',
     { parseAs: 'buffer', bodyLimit: 8 * 1024 * 1024 },
     (req, body, done) => {
       if (!body || !body.length) return done(null, {});
       try {
-        done(null, JSON.parse(body.toString('utf8')));
+        done(
+          null,
+          JSON.parse(body.toString('utf8'), (k, v) => (PROTO_KEYS.has(k) ? undefined : v))
+        );
       } catch (err) {
         err.statusCode = 400;
         done(err, undefined);
@@ -64,10 +71,32 @@ export async function build() {
 
   app.get('/health', async () => ({ ok: true, ts: Date.now() }));
 
+  // 就绪探针：真的去摸一下数据库。
+  // /health 只表示「进程活着」，Render 用它做健康检查是对的（DB 抖一下不该重启进程）；
+  // 但监控/自检需要知道「DB 到底通不通」——之前 DB 挂掉时 /health 依然全绿，
+  // 同步与 AI 全线 500 却在健康检查里看不出来。
+  app.get('/health/ready', async (req, reply) => {
+    try {
+      const { q } = await import('./lib/db.js');
+      await q('select 1');
+      return { ok: true, db: 'up', ts: Date.now() };
+    } catch (err) {
+      req.log.error({ err: err.message }, 'readiness check failed');
+      return reply.code(503).send({ ok: false, db: 'down', ts: Date.now() });
+    }
+  });
+
   // 管理后台单页：同域托管，免 CORS、免单独部署。
   // 页面本身不含任何数据 —— 数据全部走 /v1/admin/*（要管理员登录），搜索引擎也不收录。
+  // 后台令牌存在 localStorage，若被 iframe 嵌进第三方页面即可被点击劫持，故禁止被嵌。
   const adminHtml = fs.readFileSync(new URL('./admin/index.html', import.meta.url), 'utf8');
-  const serveAdmin = async (req, reply) => reply.type('text/html; charset=utf-8').send(adminHtml);
+  const serveAdmin = async (req, reply) =>
+    reply
+      .header('x-frame-options', 'DENY')
+      .header('referrer-policy', 'no-referrer')
+      .header('cache-control', 'no-store')
+      .type('text/html; charset=utf-8')
+      .send(adminHtml);
   app.get('/admin', serveAdmin);
   app.get('/admin/', serveAdmin);
 
@@ -79,7 +108,12 @@ export async function build() {
   // 这里只需要托管一个 HTML 文件，为它引入整个静态插件会让依赖树多一层、
   // 也要重新 npm install；内联 send 与现有模式一致、零新增依赖。
   const landingHtml = fs.readFileSync(new URL('./public/index.html', import.meta.url), 'utf8');
-  const serveLanding = async (req, reply) => reply.type('text/html; charset=utf-8').send(landingHtml);
+  const serveLanding = async (req, reply) =>
+    reply
+      .header('x-frame-options', 'DENY')
+      .header('referrer-policy', 'no-referrer')
+      .type('text/html; charset=utf-8')
+      .send(landingHtml);
   app.get('/portal', serveLanding);
   app.get('/portal/', serveLanding);
   // 图标单独一路：SVG 走 text 类型，否则浏览器按 HTML 解析会显示成空白页
@@ -381,13 +415,24 @@ if (isMain) {
   const app = await build();
   // 启动期跑一遍幂等 schema + 迁移：库里残留的旧模型名、被误熔断的 Key 会在启动时
   // 就地修好，用户不必再手动执行 npm run db:init（托管平台也不会替你执行）。
-  // 失败不阻断启动：数据库不可用时服务照常起，只是 AI 相关功能会报错。
+  // 默认失败不阻断启动（数据库不可用时服务照常起，只是 AI 相关功能会报错）；
+  // 生产建议设 DB_INIT_REQUIRED=1：迁移没跑完就拒绝启动 —— 否则「新代码 + 旧结构」
+  // 会在没人发现的情况下对外服务（典型症状：后台存 Key 一直 500、AI 全线 409）。
+  // 拒绝启动是安全的：托管平台会保留上一个健康版本继续服务，而不是把半残的新版本推上线。
+  const REQUIRE_DB = process.env.DB_INIT_REQUIRED === '1';
   try {
     const r = await runStartupMigrations(app.log);
-    if (r.ok) app.log.info('数据库结构自检与迁移完成');
-    else app.log.warn({ reason: r.reason }, '跳过启动期数据库迁移');
+    if (r.ok) {
+      app.log.info('数据库结构自检与迁移完成');
+    } else if (REQUIRE_DB) {
+      app.log.error({ reason: r.reason }, 'DB_INIT_REQUIRED=1：数据库迁移未完成，拒绝启动');
+      process.exit(1);
+    } else {
+      app.log.warn({ reason: r.reason }, '跳过启动期数据库迁移');
+    }
   } catch (err) {
     app.log.error({ err: err.message }, '启动期数据库迁移失败：请检查 DATABASE_URL，或手动执行 npm run db:init');
+    if (REQUIRE_DB) process.exit(1);
   }
   await app.listen({ port: env.PORT, host: '0.0.0.0' }).catch(e => {
     app.log.error(e);

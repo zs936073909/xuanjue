@@ -2,7 +2,8 @@
 # 放仓库根目录（Render 只在根目录识别 render.yaml），服务代码在 server/ 子目录。
 #
 # 数据库用 Neon（外部托管，不删数据）——DATABASE_URL 在部署时填，不写进仓库。
-# 管理员账号已在 Neon 建好（洋芋/土豆），故启动命令不跑 admin-init、不存口令。
+# 管理员账号已建在 Neon 里（用户名/口令由站长掌握，不写进仓库）。
+# 需要重置或新建管理员时在本地跑：node server/scripts/admin-init.mjs --reset
 #
 # 【2026-10】为什么去掉 rootDir: server（这是 /app 能不能上线的分水岭）：
 #   Render 官方明确「服务根目录之外的文件，在构建期与运行期都不可用」。
@@ -37,6 +38,16 @@ services:
         value: "30"
       - key: AI_RATE_PER_MINUTE
         value: "6"
+      # 单次回答的输出上限（服务端硬夹，客户端要更多也会被夹到这里）
+      - key: AI_MAX_TOKENS_CAP
+        value: "8192"
+      # 全站每日总闸门：所有用户加起来一天最多 N 次，给站长余额兜底（0 = 关闭）
+      - key: AI_GLOBAL_DAILY_LIMIT
+        value: "2000"
+      # 迁移失败即拒绝启动：宁可让本次部署失败（平台保留上一个健康版本），
+      # 也不要把「新代码 + 旧库结构」推上线 —— 那会表现为后台存 Key 一直 500、AI 全线 409。
+      - key: DB_INIT_REQUIRED
+        value: "1"
       # ---- 密钥：由 Render 生成并存后台，不写进仓库 ----
       - key: JWT_SECRET
         generateValue: true

@@ -115,6 +115,22 @@ export function assertDeviceName(v) {
   return s.slice(0, 60) || '未命名设备';
 }
 
+/**
+ * UUID 路径参数：非 UUID 直接 400。
+ * 之前是直接丢给 Postgres，非法值会在 `where id=$1` 上抛 22023，
+ * 被全局错误处理兜成 500 —— 后台一个手滑的 URL 就是一条 500 告警。
+ */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function assertUuid(v, field = 'id') {
+  const s = typeof v === 'string' ? v.trim() : '';
+  if (!UUID_RE.test(s)) {
+    const e = new Error(field + '_invalid');
+    e.statusCode = 400;
+    throw e;
+  }
+  return s;
+}
+
 // ---------- AI 云代理 ----------
 
 /** 提供商标识：与前端 PROVIDERS 的键对应，custom 表示自定义中转站 */

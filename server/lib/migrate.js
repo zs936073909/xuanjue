@@ -14,6 +14,7 @@
 // 服务照常起（表现与迁移前一致），避免「迁移失败 = 整个站打不开」。
 import fs from 'node:fs';
 import { pool } from './db.js';
+import { encryptKey, aiKeyMasterReady } from './aikey.js';
 
 const SCHEMA_URL = new URL('../schema.sql', import.meta.url);
 // 咨询锁的固定 key：同一个库被多个实例同时启动时，只有一个实例在改表，
@@ -42,6 +43,9 @@ export async function runStartupMigrations(log) {
     try {
       // simple 协议整段发送：schema.sql 里的 DO $$ 块与多条 DDL 不能走参数化协议
       await client.query({ text: sql, simple: true });
+      // schema.sql 只能做结构与纯 SQL 数据迁移；AES-256-GCM 必须在 JS 里做，所以密钥加密单独一步。
+      // 放在同一把咨询锁内：多实例同时启动时只有第一个实例加密，不会出现两把 Key 互相覆盖密文。
+      await migrateAiKeys(client, log);
     } finally {
       await client.query('select pg_advisory_unlock($1)', [LOCK_KEY]).catch(() => {});
     }
@@ -49,4 +53,46 @@ export async function runStartupMigrations(log) {
   } finally {
     client.release();
   }
+}
+
+/**
+ * 把模型池里仍以明文存放的 Key 加密（AES-256-GCM），完成后把 key_plain 置 NULL。
+ * 主密钥缺失时不阻塞启动：旧行继续可用（路由会打一条警告），站长补上 AI_KEY_MASTER
+ * 后下次启动自动加密 —— 迁移失败绝不能等于整站打不开。
+ */
+async function migrateAiKeys(client, log) {
+  const r = await client.query(
+    'select id, key_plain, key_cipher from ai_keys where key_plain is not null'
+  );
+  if (!r.rowCount) return;
+
+  if (!aiKeyMasterReady()) {
+    log?.error?.(
+      { pending: r.rowCount },
+      'AI_KEY_MASTER 未设置：模型池 Key 仍以明文存放。配置主密钥后重启即自动加密（任意随机口令即可，会自动 SHA-256 派生）'
+    );
+    return;
+  }
+
+  let encrypted = 0;
+  let cleared = 0;
+  for (const row of r.rows) {
+    try {
+      if (row.key_cipher) {
+        // 已有密文（例如上次迁移写完密文但没来得及清明文）：直接清明文
+        await client.query('update ai_keys set key_plain = null where id = $1', [row.id]);
+        cleared++;
+        continue;
+      }
+      const { cipher, nonce, tag } = encryptKey(row.key_plain);
+      await client.query(
+        'update ai_keys set key_cipher = $1, key_nonce = $2, key_tag = $3, key_plain = null where id = $4',
+        [cipher, nonce, tag, row.id]
+      );
+      encrypted++;
+    } catch (e) {
+      log?.error?.({ id: row.id, err: e.message }, '加密模型池 Key 失败（该行仍为明文）');
+    }
+  }
+  log?.info?.({ encrypted, cleared }, '模型池 Key 已加密落库（AES-256-GCM）');
 }

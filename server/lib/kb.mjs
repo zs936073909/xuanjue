@@ -19,7 +19,7 @@ const KB_DIR = path.join(DATA, 'kb');
 const INDEX_FILE = path.join(KB_DIR, 'index.json');
 const VEC_FILE = path.join(KB_DIR, 'vectors.i8');
 
-let _state = null; // { meta, buf, passages: Map, ready, error }
+let _state = null; // { meta, buf, i8, passages: Map, ready, error }
 
 function loadPassages() {
   const map = new Map();
@@ -70,6 +70,10 @@ export function kbStatus() {
     }
     st.meta = meta;
     st.buf = buf;
+    // 扫描用 Int8Array 视图：readInt8 每次调用都要做边界检查与方法调用，
+    // 1 万段 × 1024 维 ≈ 1.1e7 次循环里它是主要开销；换成类型化数组后
+    // 引擎可以走纯数值循环，单次查询从「几十毫秒 + 阻塞事件循环」降到几毫秒。
+    st.i8 = new Int8Array(buf.buffer, buf.byteOffset, buf.length);
     st.passages = loadPassages();
     st.ready = true;
     st.ok = true;
@@ -94,6 +98,36 @@ function quantize(vec) {
 }
 
 /**
+ * 查询向量缓存：同一句查询（问事原话 + 盘面特征拼接）在短时间内常被重复提交
+ * （用户反复点「深度解读」、多端同问），而 embedding 是要花钱的外部调用。
+ * 这里做一层小 LRU，命中就完全跳过上游请求。
+ */
+const QUERY_CACHE_MAX = 200;
+const QUERY_CACHE_TTL = 10 * 60 * 1000;
+const _queryCache = new Map(); // key -> { q: Int8Array, at: number }
+
+function cachedQuery(key) {
+  const hit = _queryCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > QUERY_CACHE_TTL) {
+    _queryCache.delete(key);
+    return null;
+  }
+  // 刷新 LRU 顺序
+  _queryCache.delete(key);
+  _queryCache.set(key, hit);
+  return hit.q;
+}
+
+function cacheQuery(key, q) {
+  _queryCache.set(key, { q, at: Date.now() });
+  while (_queryCache.size > QUERY_CACHE_MAX) {
+    const oldest = _queryCache.keys().next().value;
+    _queryCache.delete(oldest);
+  }
+}
+
+/**
  * 向量检索。
  * @param {string} query 自然语言查询（问事原话 + 盘面特征拼接）
  * @param {{k?:number, categories?:string[], minScore?:number}} opts
@@ -104,29 +138,43 @@ export async function searchKb(query, opts = {}) {
   const q = String(query || '').trim();
   if (!q) return { ok: true, results: [], model: st.meta.model };
   const k = Math.max(1, Math.min(20, opts.k || 5));
-
-  const vecs = await embedTexts([q], { model: st.meta.model });
-  const qv = quantize(vecs[0]);
   const { dim } = st.meta;
+
+  const cacheKey = st.meta.model + '\u0000' + q;
+  let qv = cachedQuery(cacheKey);
+  if (!qv) {
+    const vecs = await embedTexts([q], { model: st.meta.model });
+    qv = quantize(vecs[0]);
+    if (qv.length === dim) cacheQuery(cacheKey, qv);
+  }
   if (qv.length !== dim) return { ok: false, reason: 'dim_mismatch', results: [] };
 
-  const buf = st.buf;
+  const i8 = st.i8;
   const count = st.meta.count;
   const ids = st.meta.ids;
   // 归一化到 int8 后，cosine ≈ dot / 127²
   const scale = 1 / (127 * 127);
+  // top 保持升序（top[0] 是当前最小分），命中更高分就替换并重新插入，
+  // 避免每次命中都整段 sort（k=20 时 sort 成本远高于一次线性插入）。
   const top = [];
+  // 扫描约 30ms，期间不让出事件循环会把同进程的其他请求一起卡住（同步/AI 都会抖）。
+  // 每 2048 行让出一次：总耗时几乎不变，但请求之间不再互相阻塞。
+  const YIELD_EVERY = 2048;
   for (let r = 0; r < count; r++) {
+    if (r > 0 && r % YIELD_EVERY === 0) await new Promise((res) => setImmediate(res));
     const off = r * dim;
     let s = 0;
-    for (let i = 0; i < dim; i++) s += qv[i] * buf.readInt8(off + i);
+    for (let i = 0; i < dim; i++) s += qv[i] * i8[off + i];
     const score = s * scale;
     if (top.length < k) {
-      top.push({ i: r, score });
-      top.sort((a, b) => a.score - b.score);
+      let j = top.length;
+      top.push(null);
+      while (j > 0 && top[j - 1].score > score) { top[j] = top[j - 1]; j--; }
+      top[j] = { i: r, score };
     } else if (score > top[0].score) {
-      top[0] = { i: r, score };
-      top.sort((a, b) => a.score - b.score);
+      let j = 0;
+      while (j + 1 < k && top[j + 1].score < score) { top[j] = top[j + 1]; j++; }
+      top[j] = { i: r, score };
     }
   }
 

@@ -46,6 +46,10 @@ before(async () => {
   process.env.AI_KEY_MASTER = AI_MASTER;
   process.env.AI_DAILY_LIMIT = '3';
   process.env.AI_RATE_PER_MINUTE = '100';
+  // 这个文件要连打几十次注册/找回/后台登录，全局桶按生产配额会把用例本身限速掉。
+  // 把配额调高是测试环境的事，不给生产代码留后门。
+  const { GLOBAL_LIMITS } = await import('../lib/ratelimit.js');
+  for (const k of Object.keys(GLOBAL_LIMITS)) GLOBAL_LIMITS[k] = 100000;
   const { build } = await import('../index.js');
   app = await build();
   await app.listen({ port: 18787, host: '127.0.0.1' });
@@ -159,15 +163,45 @@ test('解锁：成功后 refresh 可轮换，旧 refresh 作废', async () => {
   assert.equal(r3.status, 401);
 });
 
-test('找回：前缀 + 恢复口令正确 → 换发令牌', async () => {
+test('找回：前缀 + 恢复口令正确 → 换发令牌，且旧同步令牌立即作废', async () => {
+  // 用独立账号：找回会轮换同步令牌，不能污染其他用例共用的 TOKEN
+  const R_TOKEN = 'recover-me-2026-9k2m4x';
+  const R_REC = 'recover-recovery-2026';
+  const reg = await api('/v1/auth/register', {
+    method: 'POST',
+    body: { token: R_TOKEN, recovery: R_REC, deviceName: 'recover-device' }
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+
   const r = await api('/v1/auth/recover', {
     method: 'POST',
-    body: { prefix: TOKEN.slice(0, 6), recovery: RECOVERY, deviceName: 'recovered-device' }
+    body: { prefix: R_TOKEN.slice(0, 6), recovery: R_REC, deviceName: 'recovered-device' }
   });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.ok(r.body.access);
   const me = await api('/v1/me', { token: r.body.access });
   assert.equal(me.status, 200);
+
+  // 轮换：必须回新令牌，旧令牌不再能解锁，新令牌可用
+  assert.ok(typeof r.body.token === 'string' && r.body.token.length >= 16, '找回必须回新同步令牌');
+  assert.notEqual(r.body.token, R_TOKEN);
+  const oldUnlock = await api('/v1/auth/unlock', {
+    method: 'POST',
+    body: { token: R_TOKEN, deviceName: 'x' }
+  });
+  assert.equal(oldUnlock.status, 401, '旧同步令牌必须作废');
+  const newUnlock = await api('/v1/auth/unlock', {
+    method: 'POST',
+    body: { token: r.body.token, deviceName: 'x' }
+  });
+  assert.equal(newUnlock.status, 200, '新同步令牌必须可用');
+
+  // 找回口令明文列必须已经不存在（只留哈希）
+  const col = await pool.query(
+    `select 1 from information_schema.columns
+      where table_schema='public' and table_name='users' and column_name='recovery_code'`
+  );
+  assert.equal(col.rowCount, 0, 'users.recovery_code 明文列必须已移除');
 });
 
 test('找回：恢复口令错误 401，前缀不存在 404', async () => {
@@ -186,54 +220,78 @@ test('找回：恢复口令错误 401，前缀不存在 404', async () => {
 });
 
 test('找回：同前缀多账号，只认自己那条', async () => {
-  // 令牌前缀相同（前 6 位都是 "xuanju"），但恢复口令不同：
+  // 两个账号前 6 位都是 "twinac"，但恢复口令不同：
   // 服务端必须逐条比对恢复口令，既不许串号，也不许因「多条候选」误报 ambiguous
-  const twin = await api('/v1/auth/register', {
+  const A = 'twinacct-2026-aaaa11';
+  const B = 'twinacct-2026-bbbb22';
+  const regA = await api('/v1/auth/register', {
     method: 'POST',
-    body: { token: 'xuanjue-twin-2026-9p3k7w', recovery: 'twin-recovery-77', deviceName: 'twin-device' }
+    body: { token: A, recovery: 'twin-rec-A-2026', deviceName: 'twin-a' }
   });
-  assert.equal(twin.status, 200, JSON.stringify(twin.body));
+  const regB = await api('/v1/auth/register', {
+    method: 'POST',
+    body: { token: B, recovery: 'twin-rec-B-2026', deviceName: 'twin-b' }
+  });
+  assert.equal(regA.status, 200, JSON.stringify(regA.body));
+  assert.equal(regB.status, 200, JSON.stringify(regB.body));
 
-  const mainId = await userIdOf(TOKEN);
-
-  // 用「别人」的恢复口令：能登进去，但登进去的必须是那个人自己的号
+  // 用 B 的口令：能登进去，但登进去的必须是 B 自己的号
   const other = await api('/v1/auth/recover', {
     method: 'POST',
-    body: { prefix: TOKEN.slice(0, 6), recovery: 'twin-recovery-77' }
+    body: { prefix: 'twinac', recovery: 'twin-rec-B-2026' }
   });
   assert.equal(other.status, 200, JSON.stringify(other.body));
-  assert.equal(other.body.userId, twin.body.userId, '不得串到别的账号');
-  assert.notEqual(other.body.userId, mainId, '不得串到别的账号');
+  assert.equal(other.body.userId, regB.body.userId, '不得串到别的账号');
+  assert.notEqual(other.body.userId, regA.body.userId, '不得串到别的账号');
 
-  // 自己的恢复口令：必须登回自己
+  // 用 A 的口令：必须登回 A（B 的令牌刚被轮换，前缀已变，候选里只剩 A）
   const ok = await api('/v1/auth/recover', {
     method: 'POST',
-    body: { prefix: TOKEN.slice(0, 6), recovery: RECOVERY }
+    body: { prefix: 'twinac', recovery: 'twin-rec-A-2026' }
   });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
-  assert.equal(ok.body.userId, mainId, '必须找回的是令牌主人');
-  await pool.query('delete from users where id=$1', [twin.body.userId]);
+  assert.equal(ok.body.userId, regA.body.userId, '必须找回的是令牌主人');
+
+  await pool.query('delete from users where id = any($1)', [[regA.body.userId, regB.body.userId]]);
 });
 
 test('重置恢复口令：旧口令失效，新口令生效', async () => {
+  // 独立账号：这条链路会轮换令牌，不能影响共用的 TOKEN
+  const S_TOKEN = 'resetme-2026-token-5h8j';
+  const OLD = 'reset-old-recovery-2026';
   const NEW = 'brand-new-recovery-9';
+  const reg = await api('/v1/auth/register', {
+    method: 'POST',
+    body: { token: S_TOKEN, recovery: OLD, deviceName: 'reset-device' }
+  });
+  assert.equal(reg.status, 200, JSON.stringify(reg.body));
+
   const r = await api('/v1/auth/reset-recovery', {
     method: 'POST',
-    body: { token: TOKEN, recovery: NEW }
+    body: { token: S_TOKEN, recovery: NEW }
   });
   assert.equal(r.status, 200);
+
   const old = await api('/v1/auth/recover', {
     method: 'POST',
-    body: { prefix: TOKEN.slice(0, 6), recovery: RECOVERY }
+    body: { prefix: S_TOKEN.slice(0, 6), recovery: OLD }
   });
   assert.equal(old.status, 401);
+  assert.equal(old.body.error, 'bad_recovery');
+
   const ok = await api('/v1/auth/recover', {
     method: 'POST',
-    body: { prefix: TOKEN.slice(0, 6), recovery: NEW }
+    body: { prefix: S_TOKEN.slice(0, 6), recovery: NEW }
   });
-  assert.equal(ok.status, 200);
-  // 复位，供后续用例使用
-  await api('/v1/auth/reset-recovery', { method: 'POST', body: { token: TOKEN, recovery: RECOVERY } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.ok(ok.body.token, '找回必须回新同步令牌');
+
+  // 轮换后的新令牌仍可继续重置口令
+  const again = await api('/v1/auth/reset-recovery', {
+    method: 'POST',
+    body: { token: ok.body.token, recovery: OLD }
+  });
+  assert.equal(again.status, 200);
 });
 
 test('me：账号信息与设备列表，不回传令牌哈希', async () => {
@@ -489,6 +547,25 @@ test('AI 转发：请求体按 OpenAI 协议构造，带 Authorization 头', asy
     assert.equal(sent.stream, false);
     assert.equal(sent.messages.length, 2);
     assert.equal(sent.messages[1].content, '问一件事');
+    // 服务端强制的 system 排在最前，客户端的 system 只能追加在它后面（合并成一条）
+    assert.equal(sent.messages[0].role, 'system');
+    assert.ok(sent.messages[0].content.includes('玄决'), '必须前置服务端 system');
+    assert.ok(sent.messages[0].content.includes('你是助手'), '客户端 system 不得被丢弃');
+  });
+});
+
+test('AI 转发：max_tokens 超上限被服务端夹住（不按客户端要多少给多少）', async () => {
+  const token = await freshAiToken();
+  await saveAIConfig(token);
+  await withMockUpstream(async (calls) => {
+    const r = await api('/v1/ai/chat', {
+      method: 'POST',
+      token,
+      body: { messages: [{ role: 'user', content: '长一点' }], max_tokens: 20000 }
+    });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const sent = JSON.parse(calls[0].body);
+    assert.equal(sent.max_tokens, 8192, '应被夹到 AI_MAX_TOKENS_CAP 默认值');
   });
 });
 
@@ -509,7 +586,9 @@ test('AI 转发：Anthropic 协议走 /messages 与 x-api-key', async () => {
     assert.equal(calls[0].headers['x-api-key'], AI_TEST_KEY);
     assert.equal(calls[0].headers['anthropic-version'], '2023-06-01');
     const sent = JSON.parse(calls[0].body);
-    assert.equal(sent.system, 'sys');
+    // Anthropic 只收一个 system 字段：服务端那条与客户端那条合并，且服务端在前
+    assert.ok(sent.system.includes('玄决'), '必须前置服务端 system');
+    assert.ok(sent.system.includes('sys'), '客户端 system 不得被丢弃');
     assert.equal(sent.messages.length, 1);
     assert.equal(sent.messages[0].role, 'user');
   });

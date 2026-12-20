@@ -16,14 +16,14 @@
   --ink:#2B2820;
   --ink-2:#57503F;
   --ink-3:#6F6857;
-  --clay:#BE5E3B;           /* 陶土：唯一强调 */
-  --clay-d:#A34E2E;
+  --clay:#984B2F;           /* 陶土：唯一强调（作文字色时对纸/卡/侧栏底均 ≥4.5:1） */
+  --clay-d:#804028;
   --clay-l:#D97757;
   --clay-soft:rgba(190,94,59,.09);
   --clay-line:rgba(190,94,59,.30);
-  --jade:#3F8663;
+  --jade:#31694D;
   --jade-soft:rgba(63,134,99,.12);
-  --cinnabar:#BC4B44;
+  --cinnabar:#A1403A;
   --cinnabar-soft:rgba(188,75,68,.10);
   --gold:#A9813B;
   --sh-1:0 1px 2px rgba(60,54,38,.05),0 2px 10px rgba(60,54,38,.05);
@@ -906,6 +906,10 @@ body::before{
 /* 时课首页的实时顾问：阅读流内嵌，不占满视高 */
 .rt-chat{position:static;height:auto;max-height:560px;margin-bottom:22px}
 .rt-chat .chat-msgs{min-height:180px;max-height:340px}
+/* 案例页「问这一课」：同款玻璃栏，嵌在阅读流里，默认收起 */
+.case-chat{margin:18px 0 0}
+.case-chat[hidden]{display:none}
+.case-chat .chat-msgs{min-height:120px;max-height:300px}
 
 @media(max-width:1180px){
   .ming-grid{grid-template-columns:minmax(0,1fr) 340px}
@@ -1332,6 +1336,7 @@ html.boot .amb-compass{animation:bootCompass .92s cubic-bezier(.22,1,.36,1) 1.04
 .hh-ai-pending::before{content:"";width:12px;height:12px;border-radius:50%;
   border:2px solid var(--line-2);border-top-color:var(--clay);animation:hhSpin .8s linear infinite}
 .hh-ai-actions{display:flex;justify-content:flex-end;margin-top:14px}
+.ai-quota{margin-right:auto;align-self:center;font-size:11.5px;color:var(--ink-3)}
 .hh-ask{display:flex;align-items:flex-end;gap:8px;margin-top:14px;padding:8px 8px 8px 13px;
   border:1.5px solid var(--line);border-radius:13px;background:var(--paper-2);
   transition:border-color .15s,box-shadow .15s}
@@ -1699,6 +1704,50 @@ html.boot .amb-compass{animation:bootCompass .92s cubic-bezier(.22,1,.36,1) 1.04
 .stat.alert b{color:var(--gold)}
 .hist-tools{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:22px}
 .hist-tools span{font-size:12px;color:var(--ink-3)}
+/* 复盘档案：搜索与筛选 */
+.hist-filter{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:20px}
+.hist-q{flex:1;min-width:180px;border:1px solid var(--line-2);border-radius:10px;padding:9px 12px;
+  font-size:13.5px;background:var(--card);color:var(--ink);outline:none;font-family:inherit}
+.hist-q:focus{border-color:var(--clay-line);box-shadow:0 0 0 3px var(--clay-soft)}
+.hist-filter select{border:1px solid var(--line-2);border-radius:10px;padding:8px 10px;font-size:13px;
+  background:var(--card);color:var(--ink-2);outline:none;font-family:inherit}
+.hist-count{font-size:12px;color:var(--ink-3)}
+
+/* 重要日期 */
+.imp-toolbar{display:flex;margin-bottom:18px}
+.imp-list{display:flex;flex-direction:column;gap:8px}
+.imp-item{display:flex;align-items:center;gap:14px;padding:14px 16px;border-radius:13px;
+  background:var(--card);border:1px solid var(--line);cursor:pointer;transition:border-color .15s,background .15s}
+.imp-item:hover{border-color:var(--clay-line);background:var(--card-2)}
+.imp-main{flex:1;min-width:0}
+.imp-name{font-size:15px;font-weight:600;color:var(--ink);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.imp-meta{font-size:12px;color:var(--ink-3);margin-top:4px;line-height:1.6}
+.imp-tag{font-size:10.5px;font-weight:500;color:var(--clay);border:1px solid var(--clay-line);
+  background:var(--clay-soft);border-radius:5px;padding:1px 6px}
+.imp-day{font-size:13px;color:var(--ink-2);white-space:nowrap;font-variant-numeric:tabular-nums}
+.imp-day.urgent{color:var(--cinnabar);font-weight:600}
+.imp-del{color:var(--ink-3);padding:7px;border-radius:8px;opacity:.55;transition:opacity .14s}
+.imp-item:hover .imp-del{opacity:1}
+.imp-del:hover{color:var(--cinnabar);background:var(--cinnabar-soft)}
+.imp-del svg{width:16px;height:16px}
+.imp-checks{display:flex;flex-wrap:wrap;gap:14px;margin-top:14px}
+.modal label.imp-check{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:400;
+  color:var(--ink-2);margin:0;cursor:pointer}
+.imp-check input{margin:0;accent-color:var(--clay)}
+.modal .imp-hint{font-size:12px;color:var(--ink-3);line-height:1.7;margin-top:12px}
+.imp-banner{background:linear-gradient(145deg,rgba(63,134,99,.10),rgba(190,94,59,.05));border-color:rgba(63,134,99,.32)}
+.imp-banner .due-n{color:var(--jade);font-size:19px}
+.imp-banner .due-arrow{color:var(--jade)}
+/* 复盘三问回显（列表项） */
+.hist-rv{font-size:12px;color:var(--ink-3);margin-top:4px;line-height:1.6}
+/* 行为分布：复盘三问各取值的计数 */
+.behav-dist{margin:0 0 22px;padding:14px 16px;border-radius:13px;background:var(--card);border:1px solid var(--line)}
+.behav-dist .bd-h{display:flex;align-items:baseline;gap:8px;margin-bottom:8px;font-family:var(--serif);font-size:15px;font-weight:600;color:var(--ink-2)}
+.behav-dist .bd-h span{font-family:var(--sans);font-size:11.5px;font-weight:400;color:var(--ink-3)}
+.bd-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:5px 0;font-size:12px;color:var(--ink-3)}
+.bd-row .bd-k{flex-shrink:0;width:5em;color:var(--ink-2)}
+.bd-item{display:inline-flex;align-items:baseline;gap:5px;padding:2px 9px;border-radius:7px;background:var(--card-2);border:1px solid var(--line);color:var(--ink-2)}
+.bd-item b{font-family:var(--serif);font-size:13px;color:var(--clay);font-variant-numeric:tabular-nums}
 .hist-group{margin-bottom:26px}
 .hist-group-h{display:flex;align-items:baseline;gap:8px;margin-bottom:4px}
 .hist-group-h h3{font-family:var(--serif);font-size:15px;font-weight:600;color:var(--ink-2)}

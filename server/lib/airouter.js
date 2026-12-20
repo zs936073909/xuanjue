@@ -15,6 +15,7 @@
 import { q } from './db.js';
 import { contentText } from './validate.js';
 import { supportsVideo } from './aicapability.js';
+import { decryptKeyRow } from './aikey.js';
 
 const ADJACENT = {
   easy: ['easy', 'mid', 'hard'],
@@ -105,7 +106,7 @@ export async function buildCandidates(tier, opts) {
   const r = await q(
     `select m.id as model_id, m.model, m.tier, m.priority, k.status as key_status,
             p.slug, p.name as provider_name, p.protocol, p.base_url,
-            k.id as key_id, k.key_plain
+            k.id as key_id, k.key_cipher, k.key_nonce, k.key_tag, k.key_plain
      from ai_models m
      join ai_providers p on p.id = m.provider_id
      join ai_keys k on k.provider_id = p.id and k.status in ('active','suspect')
@@ -119,6 +120,16 @@ export async function buildCandidates(tier, opts) {
   // 兜底只取 suspect（管理员手动停用的 disabled 不捡），且只在真的没 active 时才生效。
   let rows = r.rows.filter(x => x.key_status === 'active');
   if (!rows.length) rows = r.rows.filter(x => x.key_status === 'suspect');
+
+  // Key 明文只在这一刻解密一次，出了这个函数就只在出站请求的内存里活着。
+  // 解不开的行（主密钥被换过 / 迁移没跑）直接踢出候选：宁可少一家，也不能把 null 当 Bearer 发出去。
+  const usable = [];
+  for (const row of rows) {
+    const apiKey = decryptKeyRow(row);
+    if (!apiKey) continue;
+    usable.push({ ...row, apiKey });
+  }
+  rows = usable;
 
   // 视频请求：先按模型能力过滤，再进档位分组
   const rows0 = (opts && opts.video) ? rows.filter(x => supportsVideo(x.model)) : rows;
@@ -177,7 +188,7 @@ export async function buildCandidates(tier, opts) {
             model: row.model,
             modelId,
             keyId: row.key_id,
-            apiKey: row.key_plain
+            apiKey: row.apiKey
           });
         }
       }

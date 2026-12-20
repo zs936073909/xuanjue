@@ -21,6 +21,16 @@ export function getEnv() {
     AI_KEY_MASTER: env.AI_KEY_MASTER || '',
     AI_DAILY_LIMIT: clampInt(env.AI_DAILY_LIMIT, 30, 1, 100000),
     AI_RATE_PER_MINUTE: clampInt(env.AI_RATE_PER_MINUTE, 6, 1, 1000),
+    // 单次回答的输出上限（服务端硬夹）：客户端可以要更少，要更多会被夹到这个值。
+    // 为什么要有：max_tokens 直接对应站长账单，客户端传 32000 就等于一次请求顶别人十次。
+    AI_MAX_TOKENS_CAP: clampInt(env.AI_MAX_TOKENS_CAP, 8192, 256, 32000),
+    // 全站每日总闸门：所有用户加起来一天最多 N 次（0 = 关闭）。
+    // 单用户限额挡不住「注册一百个号各刷三十次」，这一层是给站长余额兜底的。
+    // 空串/undefined 走默认 2000（clampInt 会把 '' 当成 0，所以单独判一下）。
+    AI_GLOBAL_DAILY_LIMIT:
+      env.AI_GLOBAL_DAILY_LIMIT === undefined || env.AI_GLOBAL_DAILY_LIMIT === ''
+        ? 2000
+        : clampInt(env.AI_GLOBAL_DAILY_LIMIT, 2000, 0, 1000000),
     // 站长内置 Key（可选）：env 单行约定 protocol://key@base-url/model，支持 | 分隔多把轮询。
     // 全部只活在进程内存，不落库、不打日志；配了它用户端就是真正的「零配置」。
     AI_SITE_KEY: env.AI_SITE_KEY || ''

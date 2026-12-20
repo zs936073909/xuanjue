@@ -1,5 +1,7 @@
 // service-worker.js — 玄决 PWA 离线缓存与通知支持
-const CACHE_VERSION = 'v1.7.0';
+// 缓存名跟发布版本走：改这个值 = 旧缓存整批作废、用户下次打开拿到新资源。
+// 必须与历史发布用过名的名字都不同 —— 复用旧名字会直接命中旧缓存，「更新了却没生效」。
+const CACHE_VERSION = 'v1.6.0-20261220';
 const STATIC_CACHE = 'xuanjue-static-' + CACHE_VERSION;
 const DATA_CACHE = 'xuanjue-data-' + CACHE_VERSION;
 
@@ -81,7 +83,10 @@ self.addEventListener('fetch', (event) => {
         if (cached) return cached;
         return fetch(request).then((res) => {
           if (!res || res.status !== 200 || request.method !== 'GET') return res;
-          const isStatic = STATIC_ASSETS.some((p) => url.pathname.endsWith(p.replace('./', '/')) || url.pathname === p.replace('./', '/'));
+          // 预缓存清单里的走安装期缓存；其余同源 js/css（按需懒加载的塔罗/奇门/紫微大库）
+          // 走运行时缓存：首次用到才下载，下载过就留下，离线仍可用。
+          const isStatic = STATIC_ASSETS.some((p) => url.pathname.endsWith(p.replace('./', '/')) || url.pathname === p.replace('./', '/'))
+            || /\.(js|css)$/.test(url.pathname);
           if (isStatic) {
             caches.open(STATIC_CACHE).then((cache) => cache.put(request, res.clone()));
           }

@@ -88,6 +88,38 @@ ok('导出不含命中率', !JSON.stringify(exp).includes('hitRate'));
 // 9) 信号拆分
 ok('顿号/换行都能拆', XD.splitList('对方回信\n价格谈拢；第三周有答复').length === 3);
 
+// 10) 档案筛选：搜索 / 状态 / 类型（桌面端与单测共用）
+const fCases = [
+  mk({ id: 'f1', title: '换工作', desc: '要不要接这个 offer', qType: '事业合作', plan: { judgment: '我倾向接', action: '先谈薪资' } }),
+  mk({ id: 'f2', title: '租房', desc: '月底前要定下住处', qType: '出行移动', plan: { reviewAt: new Date(now + 5 * XD.DAY).toISOString().slice(0, 10) } }),
+  mk({ id: 'f3', title: '旧事', desc: '当时在纠结的事', qType: '感情关系', review: { happened: 'no', basis: '没帮上', action: '没有行动', note: '后来没联系', at: new Date().toISOString() } })
+];
+ok('筛选：默认返回全部', XD.filterCases(fCases, {}).length === 3);
+ok('筛选：关键词匹配描述', XD.filterCases(fCases, { q: 'offer' }).map(c => c.id).join(',') === 'f1');
+ok('筛选：关键词匹配判断', XD.filterCases(fCases, { q: '谈薪资' }).map(c => c.id).join(',') === 'f1');
+ok('筛选：关键词匹配复盘备注', XD.filterCases(fCases, { q: '没联系' }).map(c => c.id).join(',') === 'f3');
+ok('筛选：忽略大小写', XD.filterCases(fCases, { q: 'OFFER' }).length === 1);
+ok('筛选：状态=到期含逾期', XD.filterCases(fCases, { state: 'due' }).map(c => c.id).join(',') === 'f1');
+ok('筛选：状态=未到', XD.filterCases(fCases, { state: 'wait' }).map(c => c.id).join(',') === 'f2');
+ok('筛选：状态=已复盘', XD.filterCases(fCases, { state: 'done' }).map(c => c.id).join(',') === 'f3');
+ok('筛选：问题类型', XD.filterCases(fCases, { qType: '事业合作' }).map(c => c.id).join(',') === 'f1');
+ok('筛选：组合条件', XD.filterCases(fCases, { q: 'offer', state: 'due', qType: '事业合作' }).length === 1);
+ok('筛选：空条件不误伤', XD.filterCases([], {}).length === 0);
+
+// 11) 纯文本摘要：只列用户自己写的内容
+const sum = XD.caseSummaryText({
+  id: 's1', title: '换工作', qType: '事业合作', desc: '要不要接这个 offer',
+  createdAt: new Date(now).toISOString(),
+  card: { choice: '接 offer / 留现公司', deadline: '月底', control: '', worry: '', unchecked: '' },
+  plan: { judgment: '倾向接', action: '先谈薪资', signals: '对方加薪', reviewAt: '' },
+  review: { happened: 'yes', basis: '帮上了', action: '行动了', note: '最后谈成了', at: new Date().toISOString() }
+});
+ok('摘要含标题', sum.includes('换工作'));
+ok('摘要含问题卡', sum.includes('在什么之间选：接 offer / 留现公司'));
+ok('摘要含判断与复盘', sum.includes('倾向接') && sum.includes('实际走向：事情发生了') && sum.includes('最后谈成了'));
+ok('摘要不含盘面/预测字样', !sum.includes('盘面') && sum.includes('不预测现实'));
+ok('空案例摘要不抛错', typeof XD.caseSummaryText({}) === 'string');
+
 console.log('\n=========================');
 console.log('决策数据层 通过: ' + pass + ' 失败: ' + fail);
 process.exit(fail ? 1 : 0);

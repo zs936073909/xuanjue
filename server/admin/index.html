@@ -456,7 +456,6 @@
         <div class="panel-head">
           <h3>API Key</h3>
           <div class="btn-row">
-            <button class="ghost" id="revealKeys">显示全文</button>
             <button class="primary" id="poolTest">试跑一次</button>
           </div>
         </div>
@@ -883,9 +882,11 @@ function ask(opts) {
     const field = $('#askField');
     if (opts.field) {
       $('#askFieldLabel').textContent = opts.field.label || '';
+      field.type = opts.field.type || 'text';
       field.value = opts.field.value || '';
       wrap.classList.remove('hidden');
     } else {
+      field.type = 'text';
       field.value = '';
       wrap.classList.add('hidden');
     }
@@ -989,14 +990,14 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- AI 模型池 ----------
-let REVEAL = false;
+// Key 全文不再由列表接口下发：要看某一把，走 POST /ai/keys/:id/reveal（要再输一次管理员口令）。
 
 async function loadPool() {
   try {
     const [ps, ms, ks] = await Promise.all([
       api('/v1/admin/ai/providers'),
       api('/v1/admin/ai/models'),
-      api('/v1/admin/ai/keys' + (REVEAL ? '?reveal=1' : ''))
+      api('/v1/admin/ai/keys')
     ]);
 
     $('#providerRows').innerHTML = ps.providers.map(p => `
@@ -1026,12 +1027,13 @@ async function loadPool() {
       <tr>
         <td>${esc(k.provider_slug)}</td>
         <td>${esc(k.label || '')}</td>
-        <td class="mono small">${esc(REVEAL ? (k.key_plain || '') : k.hint)}</td>
+        <td class="mono small" data-key-cell="${k.id}">${esc(k.hint || '')}</td>
         <td>${k.status === 'active' ? '<span class="tag ok">正常</span>' :
              k.status === 'suspect' ? '<span class="tag bad">可疑</span>' : '<span class="tag neutral">停用</span>'}</td>
         <td class="num">${k.fails}</td>
         <td class="small muted">${fmtTime(k.last_ok_at)}</td>
         <td class="btn-row">
+          <button class="ghost small" data-reveal-key="${k.id}">显示全文</button>
           ${k.status !== 'active' ? `<button class="ghost small" data-key-activate="${k.id}">启用</button>` : `<button class="ghost small" data-key-disable="${k.id}">停用</button>`}
           <button class="ghost small" data-del-key="${k.id}">删除</button>
         </td>
@@ -1065,12 +1067,6 @@ function renderPoolGuide(providers, models, keys) {
       '<li style="list-style:none;margin-left:-20px;margin-top:6px">🎉 全部就绪 —— 点右上「试跑一次」验证真实调用。</li>');
   }
 }
-
-$('#revealKeys').addEventListener('click', () => {
-  REVEAL = !REVEAL;
-  $('#revealKeys').textContent = REVEAL ? '隐藏全文' : '显示全文';
-  loadPool();
-});
 
 $('#viewPresets').addEventListener('click', async () => {
   const box = $('#presetList');
@@ -1177,12 +1173,28 @@ $('#saveKey').addEventListener('click', async () => {
   } catch (e) { toast('保存失败：' + e.message); }
 });
 
-// 表格内按钮：删除 / 启停
+// 表格内按钮：显示全文 / 删除 / 启停
 $('#view-pool').addEventListener('click', async (e) => {
   const del = e.target.closest('[data-del-provider],[data-del-model],[data-del-key]');
   const toggle = e.target.closest('[data-key-activate],[data-key-disable]');
+  const reveal = e.target.closest('[data-reveal-key]');
   try {
-    if (del) {
+    if (reveal) {
+      // 单把 Key 的全文：必须再输一次管理员口令（防后台会话被借用后顺手导出全部 Key）。
+      // 全文只写进当前单元格，刷新/切页即恢复掩码；服务端响应是 no-store，不会进浏览器磁盘缓存。
+      const id = reveal.dataset.revealKey;
+      const pwd = await ask({
+        title: '显示 Key 全文',
+        message: '为防后台会话被借用后批量导出 Key，请再输入一次管理员口令。',
+        field: { label: '管理员口令', type: 'password', required: true, requiredMsg: '请输入管理员口令' },
+        okText: '显示'
+      });
+      if (pwd === null) return;
+      const r = await api('/v1/admin/ai/keys/' + id + '/reveal', { method: 'POST', body: { password: pwd } });
+      const cell = $('#view-pool').querySelector('[data-key-cell="' + id + '"]');
+      if (cell) cell.textContent = r.key_plain || '';
+      toast('已显示全文（刷新后恢复掩码）');
+    } else if (del) {
       const what = del.dataset.delProvider ? '该厂商（其下模型与 Key 会一并删除）'
         : del.dataset.delModel ? '该模型' : '该 API Key';
       const ok = await ask({ title: '删除确认', message: '确定删除' + what + '？此操作不可恢复。', okText: '删除' });

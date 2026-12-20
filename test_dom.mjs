@@ -1,6 +1,8 @@
 // test_dom.mjs — jsdom 端到端 UI 测试
 import {JSDOM} from 'jsdom';
 import fs from 'fs';
+// 版本号以 package.json 为唯一来源：写死版本号会让每次发版都要改测试，且必然漏改
+const APP_VERSION=JSON.parse(fs.readFileSync('./package.json','utf8')).version;
 const errors=[];
 function makeStorage(){
   const map=new Map();
@@ -148,12 +150,12 @@ ok('我的页含玄顾问', pc.textContent.includes('玄顾问'));
 ok('我的页含备份', pc.textContent.includes('数据管理'));
 ok('我的页含隐私与安全入口', pc.textContent.includes('隐私与安全'));
 ok('我的页含应用锁入口', !!d.getElementById('btnLockSetting'));
-ok('我的页含版本', pc.textContent.includes('V1.5.0'));
+ok('我的页含版本', pc.textContent.includes('V' + APP_VERSION));
 ok('导出备份按钮存在', !!d.getElementById('btnExport'));
 ok('清除按钮存在', !!d.getElementById('btnClear'));
 ok('导入备份按钮存在', !!d.getElementById('btnImport'));
 ok('备份卡显示存储信息', pc.textContent.includes('本地存储'));
-ok('版本号显示 V1.5.0', pc.textContent.includes('V1.5.0'));
+ok('版本号与 package.json 一致', pc.textContent.includes('V' + APP_VERSION));
 // 8.1 AI 能力状态卡（云端 AI / 自带 Key / 本地演示 / 规则兜底 四态之一必须出现）
 ok('AI 能力状态卡存在', !!d.getElementById('aiCapCard'));
 ok('AI 能力卡有状态标题', /大模型已就绪|云端 AI 已就绪|本地演示模式|本地规则模式/.test(pc.textContent));
@@ -164,7 +166,7 @@ ok('模型配置入口存在', !!d.getElementById('btnAiConfig'));
 d.getElementById('btnAbout').click();
 await sleep(40);
 ok('关于弹窗含免责声明', d.querySelector('.modal').textContent.includes('不构成'));
-ok('关于弹窗含 V1.5.0', d.querySelector('.modal').textContent.includes('V1.5.0'));
+ok('关于弹窗含版本号', d.querySelector('.modal').textContent.includes('V' + APP_VERSION));
 ok('关于弹窗含方法论入口', !!d.getElementById('btnMethodology'));
 // 9.1 方法论说明页（L3 信任层）
 d.getElementById('btnMethodology').click();
@@ -272,6 +274,91 @@ if(vb){
 }
 // 13.6 tab 指示条：激活 tab 存在 ::after 规则（CSS 已加载则由样式表承载）
 ok('tabbar 存在且含激活项', !!d.querySelector('.tabbar .tab.active'));
+
+// 14. 农历提醒换算（daysUntil 的农历分支）：闰月、越界阻断、跨时区一致
+{
+  const A=w.App;
+  const ymd=(dt)=>dt?((dt.getFullYear())+'-'+(dt.getMonth()+1)+'-'+dt.getDate()):'null';
+  // 2025 年有闰六月：闰六月初一 = 2025-07-25，平六月初一 = 2025-06-25
+  ok('农历平月换算正确', ymd(A.lunarToSolar(2025,6,1,false))==='2025-6-25');
+  ok('农历闰月换算正确', ymd(A.lunarToSolar(2025,6,1,true))==='2025-7-25');
+  ok('闰月与平月不是同一天', ymd(A.lunarToSolar(2025,6,1,true))!==ymd(A.lunarToSolar(2025,6,1,false)));
+  // 2024 年没有闰六月：该闰月不存在，必须阻断（返回 null）而不是悄悄落到平月
+  ok('不存在的闰月被阻断', A.lunarToSolar(2024,6,1,true)===null);
+  // 越界：2025 年农历二月只有 29 天，十三月/零月不存在
+  ok('越界日期被阻断（30 日）', A.lunarToSolar(2025,2,30,false)===null);
+  ok('越界月份被阻断（13 月）', A.lunarToSolar(2025,13,1,false)===null);
+  ok('越界月份被阻断（0 月）', A.lunarToSolar(2025,0,1,false)===null);
+  // daysUntil 农历分支：闰月开关 + 越界返回 null（界面上显示为「日期无效」）
+  const today=new Date();today.setHours(0,0,0,0);
+  const y=today.getFullYear();
+  const leapSolar=A.lunarToSolar(y,6,1,true);
+  if(leapSolar){
+    const expect=Math.round((new Date(leapSolar.getFullYear(),leapSolar.getMonth(),leapSolar.getDate())-today)/86400000);
+    ok('daysUntil 闰月按闰月算', A.daysUntil(y+'-06-01',{lunar:true,leap:true})===expect);
+  }else{
+    ok('daysUntil 闰月按闰月算（当年无此闰月→null）', A.daysUntil(y+'-06-01',{lunar:true,leap:true})===null);
+  }
+  ok('daysUntil 越界日期返回 null', A.daysUntil('2025-13-01',{lunar:true})===null);
+  ok('daysUntil 公历分支不受影响', typeof A.daysUntil('2099-01-01',{})==='number');
+  // 跨时区：同一农历日期在不同进程时区必须换算出同一个公历日（换算只看历法，不看本机时区）
+  try{
+    const {execFileSync}=await import('node:child_process');
+    const child=`
+      const {JSDOM}=require('jsdom');const fs=require('fs');
+      const html=fs.readFileSync('./index.html','utf8');
+      const dom=new JSDOM(html,{url:'file://'+process.cwd()+'/index.html',runScripts:'dangerously',resources:'usable',pretendToBeVisual:true});
+      setTimeout(()=>{
+        const out={};
+        try{
+          const A=dom.window.App;
+          const f=(dt)=>dt?(dt.getFullYear()+'-'+(dt.getMonth()+1)+'-'+dt.getDate()):'null';
+          out.leap=f(A.lunarToSolar(2025,6,1,true));
+          out.flat=f(A.lunarToSolar(2025,6,1,false));
+          out.blocked=A.lunarToSolar(2024,6,1,true)===null;
+        }catch(e){out.err=e.message;}
+        console.log(JSON.stringify(out));
+        process.exit(0);
+      },1200);
+    `;
+    const run=(tz)=>JSON.parse(String(execFileSync(process.execPath,['-e',child],{cwd:process.cwd(),env:Object.assign({},process.env,{TZ:tz}),encoding:'utf8'})).trim().split('\n').pop());
+    const a=run('Asia/Shanghai');
+    const b=run('America/Los_Angeles');
+    ok('跨时区闰月换算一致', a.leap===b.leap&&a.leap==='2025-7-25');
+    ok('跨时区平月换算一致', a.flat===b.flat&&a.flat==='2025-6-25');
+    ok('跨时区越界阻断一致', a.blocked===true&&b.blocked===true);
+  }catch(e){errors.push('跨时区农历用例失败: '+e.message);ok('跨时区农历用例执行',false);}
+}
+
+// 15. 首页功能回归：九宫飞星入口 / 重要日期提醒 / 语音房死壳已移除
+{
+  d.querySelector('.tab[data-tab="home"]').click();
+  await sleep(60);
+  ok('首页恢复九宫飞星入口', !!d.getElementById('btnFeixing') && !!d.getElementById('fxMini'));
+  ok('飞星迷你盘 9 宫', d.querySelectorAll('#fxMini .fx-mini-cell').length === 9);
+  ok('语音房死壳已移除', !d.getElementById('btnVoice') && !pc.textContent.includes('语音房'));
+
+  // 重要日期：加入一条明天到期的记录后重绘首页应出现提醒卡
+  const t=new Date();t.setDate(t.getDate()+1);
+  const ds=t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0');
+  w.Store.saveImportant({id:'imp-test-1',name:'测试约定日',date:ds,note:'',lunar:false,leap:false,repeat:''});
+  d.querySelector('.tab[data-tab="home"]').click();
+  await sleep(60);
+  ok('首页重要日期提醒卡出现', !!d.querySelector('.home-important-card') && pc.textContent.includes('测试约定日'));
+  d.getElementById('importantMore').click();
+  await sleep(60);
+  ok('进入重要日期管理页', pc.textContent.includes('重要日期') && !!d.getElementById('btnAddImportant'));
+  ok('管理页显示该记录', pc.textContent.includes('测试约定日'));
+
+  d.querySelector('.tab[data-tab="home"]').click();
+  await sleep(60);
+  d.getElementById('btnFeixing').click();
+  await sleep(60);
+  ok('飞星页可打开', pc.textContent.includes('九宫飞星') && pc.textContent.includes('吉凶详解'));
+  d.getElementById('backFeixing').click();
+  await sleep(60);
+  ok('飞星页可返回首页', !!d.getElementById('homeAskInput'));
+}
 
 console.log('\n=========================');
 console.log('DOM 测试 通过:',pass,'失败:',fail);

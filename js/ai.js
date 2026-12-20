@@ -504,6 +504,7 @@
       ai_proxy_disabled:'云端 AI 暂未开启，请改用自己填写的 API Key。',
       ai_not_configured:'云端 AI 尚未配置：站长未提供 Key，且你未在云端配置里填写。请在「我的 → 玄顾问 → 模型配置」中填写自己的 Key。',
       daily_limit_reached:'今日云端提问次数已用完，明天 0 点恢复。急用可在「模型配置」中填写自己的 Key 使用。',
+      global_daily_limit_reached:'全站今日额度已用完（所有用户合计），明天 0 点恢复。急用可在「模型配置」中填写自己的 Key 使用。',
       rate_limited:'操作太快了，请稍等几秒再试。',
       upstream_timeout:'模型服务响应超时，请稍后重试。',
       upstream_unreachable:'暂时连不上模型服务，请稍后重试。',
@@ -719,7 +720,7 @@
         if(e.name==='AbortError'&&opts.signal&&opts.signal.aborted)throw e;
         // 明确的服务端拒绝类错误（限次/限流/未配置）不回落：回落只会换个姿势失败
         const code=e&&(e.proxyCode||e.body&&e.body.error);
-        const fatal=code==='daily_limit_reached'||code==='rate_limited'||code==='ai_not_configured'||code==='ai_proxy_disabled';
+        const fatal=code==='daily_limit_reached'||code==='global_daily_limit_reached'||code==='rate_limited'||code==='ai_not_configured'||code==='ai_proxy_disabled';
         if(!fatal){
           const status=e&&e.status;
           const retryable=status>=500||status===429||!status||/网络|Failed to fetch/i.test(e.message||'');
@@ -947,6 +948,7 @@
           const reason=(cfgR&&cfgR.reason)||'';
           if(reason==='ai_proxy_disabled')return{ok:false,msg:'云端 AI 暂未开启',detail:'站长未开启云端 AI 服务。急用可在「模型配置」中填写自己的 Key。'};
           if(reason==='daily_limit_reached')return{ok:false,msg:'今日云端提问次数已用完',detail:'明天 0 点恢复；急用可填写自己的 Key。'};
+          if(reason==='global_daily_limit_reached')return{ok:false,msg:'全站今日额度已用完',detail:'所有用户合计的云端额度已耗尽，明天 0 点恢复；急用可填写自己的 Key。'};
           if(reason==='rate_limited')return{ok:false,msg:'操作太快了',detail:'请稍等几秒再重试。'};
           return{ok:false,msg:'云端 AI 未配置',detail:'服务端未提供可用的模型配置（站长未配置 Key）。可填写自己的 Key 后重试。'};
         }
@@ -1407,20 +1409,35 @@
   // 后续 chat 复用历史，实现"两栏都长期记忆"（命理栏记命盘、卜筮栏记卦象）。
 
   // 初始化/加载一个对话线程
-  // - 若 Store 已有该 threadId 的历史，直接加载返回
+  // - 若 Store 已有该 threadId 的历史，加载并返回；若这次带了新的 contextSummary，
+  //   就地刷新线程里的命盘/卦象上下文消息（多轮对话中盘面可能已重排，旧摘要会让模型答错）
   // - 否则用 systemPrompt（system 角色）+ contextSummary（user 角色，作为命盘上下文）初始化并存盘
   //   并追加一条 assistant 占位回复确认已加载上下文，避免 LLM 把首条命盘摘要当作待回答问题
   // 返回当前历史消息数组 [{role,content,ts}]
   function startChat(threadId, systemPrompt, contextSummary){
     if(!threadId)return [];
     const existing=Store.getChat(threadId);
-    if(existing&&existing.length)return existing;
+    if(existing&&existing.length){
+      if(contextSummary){
+        const idx=existing.findIndex(m=>m&&m.ctx);
+        // 老线程没有 ctx 标记：按 startChat 的固定结构（system + 上下文 user）定位
+        const legacy=(idx<0&&existing[0]&&existing[0].role==='system'&&existing[1]&&existing[1].role==='user')?1:-1;
+        const at=idx>=0?idx:legacy;
+        if(at>=0&&existing[at].content!==contextSummary){
+          const next=existing.slice();
+          next[at]=Object.assign({},next[at],{content:contextSummary,ctx:true,ts:Date.now()});
+          Store.saveChat(threadId,next);
+          return next;
+        }
+      }
+      return existing;
+    }
     const messages=[];
     if(systemPrompt){
       messages.push({role:'system',content:systemPrompt,ts:Date.now()});
     }
     if(contextSummary){
-      messages.push({role:'user',content:contextSummary,ts:Date.now()});
+      messages.push({role:'user',content:contextSummary,ts:Date.now(),ctx:true});
       messages.push({role:'assistant',content:'已收到命盘/卦象上下文，将基于此结构化数据回答后续问题。请提问。',ts:Date.now()});
     }
     Store.saveChat(threadId,messages);

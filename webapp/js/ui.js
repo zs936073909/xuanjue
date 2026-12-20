@@ -45,7 +45,12 @@ const K_SET = 'xj_web_settings';
 const K_CASES = 'xj_web_cases';
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  // 写失败（隐私模式 / 配额满 / 存储被禁）必须让调用方知道：
+  // 之前是空 catch，界面照常提示「已存入档案」，用户的案例与复盘其实一条都没存下来。
+  set(k, v) {
+    try { localStorage.setItem(k, JSON.stringify(v)); return true; }
+    catch (e) { console.warn('[xj] 本机存储写入失败', k, e && e.name); return false; }
+  }
 };
 const DEFAULT_SET = { theme: 'light', dlGuiRen: '昼夜贵人', dlSheHai: '涉害取深', yueJiang: '中气定将', tarotReverse: '随机正逆位', railHidden: false };
 let settings = Object.assign({}, DEFAULT_SET, LS.get(K_SET, {}));
@@ -58,9 +63,70 @@ function saveCase(c) {
   const arr = listCases();
   const i = arr.findIndex(x => x.id === c.id);
   if (i >= 0) arr[i] = c; else arr.unshift(c);
-  LS.set(K_CASES, arr);
+  // 写盘失败必须说清楚：这是用户唯一的数据副本
+  if (!LS.set(K_CASES, arr)) toast('本机存储不可用（隐私模式或空间已满），本次记录未保存');
 }
 function deleteCase(id) { LS.set(K_CASES, listCases().filter(c => c.id !== id)); }
+
+/* ---------------- 重要日期（生日 / 约定 / 事务节点） ---------------- */
+// 与移动端同结构：{ id, name, date:'YYYY-MM-DD', note, lunar, leap, repeat:'year'|'', updatedAt }
+const K_IMPORTANT = 'xj_web_important';
+function listImportant() {
+  const arr = LS.get(K_IMPORTANT, []);
+  return Array.isArray(arr) ? arr : [];
+}
+function saveImportant(it) {
+  const arr = listImportant();
+  const i = arr.findIndex(x => x.id === it.id);
+  if (i >= 0) arr[i] = it; else arr.push(it);
+  if (!LS.set(K_IMPORTANT, arr)) toast('本机存储不可用（隐私模式或空间已满），重要日期未保存');
+}
+function deleteImportant(id) { LS.set(K_IMPORTANT, listImportant().filter(x => x.id !== id)); }
+function iid() { return 'i' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+
+// 农历 → 公历（交给 lunar-javascript；不存在的闰月/越界日期直接抛错 → 返回 null，不猜日期）
+function lunarToSolar(ly, lm, ld, isLeap) {
+  const L = window.LJ && window.LJ.Lunar;
+  if (!L || !ly || !lm || !ld) return null;
+  try {
+    const s = L.fromYmd(ly, isLeap ? -Math.abs(lm) : Math.abs(lm), ld).getSolar();
+    return new Date(s.getYear(), s.getMonth() - 1, s.getDay());
+  } catch (e) { return null; }
+}
+
+// 距今天数：item.lunar 时按农历换算（repeat='year' 按每年重复算）；无效日期返回 null
+function daysUntil(dateStr, item) {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  let target;
+  if (item && item.lunar) {
+    const parts = String(dateStr).split('-').map(x => parseInt(x, 10));
+    if (parts.length !== 3 || isNaN(parts[1]) || isNaN(parts[2])) return null;
+    const leap = !!item.leap;
+    const y = today.getFullYear();
+    let solar = lunarToSolar(y, parts[1], parts[2], leap);
+    if (!solar || (item.repeat === 'year' && solar < today)) solar = lunarToSolar(y + 1, parts[1], parts[2], leap);
+    if (!solar) return null;
+    target = new Date(solar.getFullYear(), solar.getMonth(), solar.getDate());
+  } else {
+    target = new Date(dateStr + 'T00:00:00');
+    if (item && item.repeat === 'year') {
+      const y = today.getFullYear();
+      target.setFullYear(y);
+      target.setHours(0, 0, 0, 0);
+      if (target < today) target.setFullYear(y + 1);
+    }
+    target.setHours(0, 0, 0, 0);
+  }
+  if (isNaN(target.getTime())) return null;
+  return Math.round((target - today) / 86400000);
+}
+function importantDayText(d) {
+  if (d === null || d === undefined) return '日期无效';
+  if (d === 0) return '今天';
+  if (d === 1) return '明天';
+  if (d === -1) return '昨天';
+  return d > 0 ? d + ' 天后' : '已过 ' + (-d) + ' 天';
+}
 
 /* ---------------- 引擎封装（薄包装，零算法改动） ---------------- */
 function computeDL(date, qType) {
@@ -121,6 +187,8 @@ function buildRt() {
 function getRt() { if (!rt || rt.key !== rtKey(new Date())) rt = buildRt(); return rt; }
 // 案例页各自的法门结果缓存：caseId → {name:{status,comp}}
 const caseCache = {};
+// 案例页判断表单的草稿落盘钩子：切页 / 刷新前调用，避免输入丢失
+let _flushPlan = null;
 
 /* ---------------- 吐司 / 模态 ---------------- */
 let toastTimer = null;
@@ -131,10 +199,33 @@ function toast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), 2200);
 }
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;left:-9999px;top:0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) { toast('复制失败，请手动选择文本'); }
+  ta.remove();
+}
+function copyText(text, okMsg) {
+  const done = () => toast(okMsg || '已复制');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+  } else fallbackCopy(text, done);
+}
 function openModal(html) {
   const root = $('#modalRoot');
   root.innerHTML = '<div class="modal-bg"></div><div class="modal">' + html + '</div>';
   root.classList.add('show');
+  const box = $('.modal', root);
+  if (box) {
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    const h3 = $('h3', box);
+    if (h3) { if (!h3.id) h3.id = 'modalTitle'; box.setAttribute('aria-labelledby', h3.id); }
+  }
   const close = () => { root.classList.remove('show'); root.innerHTML = ''; };
   $('.modal-bg', root).onclick = close;
   const c = $('.modal-close', root); if (c) c.onclick = close;
@@ -167,6 +258,15 @@ document.addEventListener('pointerdown', e => {
   setTimeout(() => rip.remove(), 900);
 }, { passive: true });
 /* ---------------- 右栏：盘面抽屉 ---------------- */
+// 抽屉收起时必须 inert：否则键盘焦点与读屏仍会进到看不见的侧栏 / 盘面里
+function setInert(el, on) {
+  if (!el) return;
+  if (on) el.setAttribute('inert', ''); else el.removeAttribute('inert');
+}
+function syncInert() {
+  setInert($('#rail'), app.classList.contains('rail-hidden'));
+  setInert($('#board'), !app.classList.contains('board-open'));
+}
 function openBoard(html) {
   boardInner.innerHTML = html;
   // 重触发"展卷"动画：先摘 class、强制回流、再挂回
@@ -175,6 +275,7 @@ function openBoard(html) {
   boardInner.classList.add('in');
   app.classList.add('board-open');
   $('#board').setAttribute('aria-hidden', 'false');
+  syncInert();
   const c = $('.board-close', boardInner);
   if (c) c.onclick = closeBoard;
   if (window.Fx) Fx.enhance(boardInner);
@@ -182,6 +283,7 @@ function openBoard(html) {
 function closeBoard() {
   app.classList.remove('board-open');
   $('#board').setAttribute('aria-hidden', 'true');
+  syncInert();
 }
 function boardHead(title) {
   return '<div class="board-h"><h3>' + esc(title) + '</h3>' +
@@ -355,7 +457,7 @@ function tendBadge(t) { const x = tendOf(t); return '<span class="tend ' + x.cls
 const TAROT_DIR = 'assets/tarot/';
 function tarotSpreadHTML(cards) {
   return '<div class="spread">' + cards.map((c, i) =>
-    '<div class="rcard" data-board="塔罗" title="点击展开盘面">' +
+    '<div class="rcard" data-board="塔罗" role="button" tabindex="0" title="点击展开盘面">' +
       '<div class="rc-inner">' +
         '<div class="rc-side rc-side-back"></div>' +
         '<div class="rc-side rc-side-face' + (c.reverse ? ' rev' : '') + '">' +
@@ -623,6 +725,7 @@ function qcardInputsHTML(card) {
 }
 
 function renderHome() {
+  qtypeSel = '其他'; // 每次重绘首页都重置：上一次选的问题类型不该带到下一次
   const r = getRt();
   const cases = listCases();
   const due = cases.filter(c => { const s = XD.dueState(c).state; return s === 'due' || s === 'late'; });
@@ -638,6 +741,19 @@ function renderHome() {
     h += '<button class="due-banner" id="dueGo"><span class="due-n">' + due.length + '</span>' +
       '<span class="due-t">条问事到了复盘的时候<i>不是查准不准，是看你当时怎么想的</i></span>' +
       '<span class="due-arrow">→</span></button>';
+  }
+
+  // 重要日期提醒：未来 7 天 + 昨天；没有临近日期时不占位
+  const impUp = listImportant()
+    .map(it => ({ it, d: daysUntil(it.date, it) }))
+    .filter(x => x.d !== null && x.d >= -1 && x.d <= 7)
+    .sort((a, b) => a.d - b.d);
+  if (impUp.length) {
+    const n = impUp[0];
+    h += '<button class="due-banner imp-banner" id="impGo"><span class="due-n">⌾</span>' +
+      '<span class="due-t">' + esc(n.it.name) + ' · ' + importantDayText(n.d) +
+      (impUp.length > 1 ? ' 等 ' + impUp.length + ' 个重要日期' : '') +
+      '<i>生日、约定与事务节点，别忘了</i></span><span class="due-arrow">→</span></button>';
   }
 
   // 起课：唯一创建入口，放在首屏最前
@@ -792,6 +908,8 @@ function bindHome() {
 
   const dueBtn = $('#dueGo');
   if (dueBtn) dueBtn.onclick = () => { location.hash = '#/history'; };
+  const impBtn = $('#impGo');
+  if (impBtn) impBtn.onclick = () => { location.hash = '#/important'; };
 
   // 展开盘面
   $$('#readZone [data-board]').forEach(b => b.onclick = () => {
@@ -972,6 +1090,7 @@ function reflectViewHTML(c) {
 }
 
 function renderCase(id) {
+  _flushPlan = null;
   const c = getCase(id);
   if (!c) { renderNotFound(); return; }
   if (!caseCache[id]) caseCache[id] = { '大六壬': { status: 'ready', comp: computeDL(new Date(c.createdAt), c.qType) }, current: '大六壬' };
@@ -994,8 +1113,11 @@ function renderCase(id) {
       '到了回头看看的时候：当时的判断，现在怎么看？</div>';
   }
   if (XD.isReviewed(c)) {
-    h += '<div class="review-banner">已复盘 · ' + esc(fmtDT(new Date(c.review.at))) +
-      (c.review.note ? '<br><span class="rb-note">' + esc(c.review.note) + '</span>' : '') + '</div>';
+    const rv = c.review || {};
+    const tri = reviewTriplet(rv);
+    h += '<div class="review-banner">已复盘 · ' + esc(fmtDT(new Date(rv.at))) +
+      (tri ? '<br><span class="rb-note">' + esc(tri) + '</span>' : '') +
+      (rv.note ? '<br><span class="rb-note">' + esc(rv.note) + '</span>' : '') + '</div>';
   }
 
   h += qcardViewHTML(c.card);
@@ -1028,10 +1150,13 @@ function renderCase(id) {
   // 我的判断 / 复盘
   h += planViewHTML(c);
   h += '<div class="read-actions">' +
+    '<button class="btn ghost" id="btnAskCase" aria-expanded="false" aria-controls="caseAsk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a8 8 0 1 1-3.2-6.4"/><path d="M8 11h8M8 15h5"/></svg>问这一课</button>' +
     '<button class="btn ghost" id="btnReview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>' + (XD.isReviewed(c) ? '修改复盘' : '现在复盘') + '</button>' +
+    '<button class="btn ghost" id="btnCopyCase"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg>复制摘要</button>' +
     '<button class="btn ghost" id="btnExportCase"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg>导出记录</button>' +
     '<button class="btn ghost" id="btnDelCase"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg>删除</button>' +
     '</div>';
+  h += caseAskHTML();
 
   // 同刻别法
   h += '<div class="other-methods"><div class="om-head"><h3>同一时刻 · 别法对照</h3></div><div class="om-row">';
@@ -1051,13 +1176,48 @@ function renderCase(id) {
 
   const qcEdit = $('#qcEdit');
   if (qcEdit) qcEdit.onclick = () => editCardModal(c);
-  const planSave = $('#planSave');
-  if (planSave) planSave.onclick = () => {
-    const p = c.plan || XD.blankPlan();
+  // 判断表单失焦即存草稿：中途切页/刷新不再丢输入；打开复盘弹窗前再 flush 一次，
+  // 否则复盘保存会把表单里还没落盘的输入覆盖掉。
+  const flushPlan = () => {
+    const p = Object.assign(XD.blankPlan(), c.plan || {});
+    const before = JSON.stringify(p);
     $$('[data-plan]').forEach(el => { p[el.dataset.plan] = el.value.trim(); });
-    c.plan = p; saveCase(c); renderCase(id); toast('已记下你的判断');
+    c.plan = p;
+    if (JSON.stringify(p) !== before) saveCase(c);
+    const btn = $('#planSave');
+    if (btn) btn.textContent = (p.judgment || p.action) ? '更新记录' : '留下我的判断';
+    return p;
   };
-  $('#btnReview').onclick = () => reviewModal(c);
+  _flushPlan = flushPlan;
+  $$('[data-plan]').forEach(el => el.addEventListener('blur', flushPlan));
+  const planSave = $('#planSave');
+  if (planSave) planSave.onclick = () => { flushPlan(); renderCase(id); toast('已记下你的判断'); };
+  $('#btnReview').onclick = () => { flushPlan(); reviewModal(c); };
+  const askBtn = $('#btnAskCase');
+  if (askBtn) askBtn.onclick = () => {
+    const panel = $('#caseAsk');
+    if (!panel) return;
+    const open = panel.hidden;
+    panel.hidden = !open;
+    askBtn.setAttribute('aria-expanded', String(open));
+    if (open) { const i = $('#caseAskInput'); if (i) i.focus(); }
+  };
+  bindCaseAsk(c, cache);
+  $('#btnCopyCase').onclick = () => {
+    // 纯文字摘要：只列用户自己写下的内容 + 当前法门的盘面事实，方便贴进笔记或发给朋友
+    let txt = XD.caseSummaryText(c);
+    const name = cache.current;
+    const cur = name === '大六壬' ? (cache['大六壬'] && cache['大六壬'].comp) : (cache[name] && cache[name].comp);
+    if (cur) {
+      const facts = factsOf(name, cur, c);
+      if (facts.length) {
+        const block = name + '盘面要点：\n' + facts.map(([k, v]) => '  ' + k + '：' + v).join('\n');
+        const marker = '\n\n—— 玄决不预测现实';
+        txt = txt.includes(marker) ? txt.replace(marker, '\n\n' + block + marker) : (txt + '\n\n' + block);
+      }
+    }
+    copyText(txt, '已复制文字摘要');
+  };
   $('#btnExportCase').onclick = () => {
     const blob = new Blob([XD.exportJSON([c])], { type: 'application/json' });
     const a = document.createElement('a');
@@ -1094,6 +1254,121 @@ async function switchCaseMethod(id, name) {
   }
   cache.current = name;
   renderCase(id);
+}
+
+/* ---------- 问这一课：就某一条旧案例继续追问（上下文＝这条记录的盘面 + 问题卡 + 当时的判断） ---------- */
+const CASE_SUGGESTS = ['这一课在讲什么？', '当时我的判断漏了什么？', '现在回头看，我该先核实什么？'];
+const caseAskHist = {}; // caseId → 追问记录；只留内存，不新增存储 key
+let caseAskBusy = false;
+function caseAskHTML() {
+  return '<div class="ming-chat rt-chat case-chat" id="caseAsk" hidden>' +
+    '<div class="chat-h"><div class="ch-ico">问</div><div><div class="ch-t">问这一课</div>' +
+    '<div class="ch-d">就这条旧记录继续追问 · 不重新起盘</div></div></div>' +
+    '<div class="chat-msgs" id="caseAskMsgs" aria-live="polite"></div>' +
+    '<div class="chat-suggest" id="caseAskSuggest">' +
+    CASE_SUGGESTS.map(q => '<button class="chip" data-q="' + esc(q) + '">' + esc(q) + '</button>').join('') +
+    '</div>' +
+    '<div class="chat-input"><textarea id="caseAskInput" rows="1" placeholder="就这条记录问点什么… Enter 发送"></textarea>' +
+    '<button class="chat-send" id="caseAskSend" type="button" aria-label="发送提问" title="发送"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div>' +
+    '<div class="chat-foot">AI 由云端模型生成，仅作文化参考；这条记录的盘面与提问会发送至云端</div></div>';
+}
+function buildCaseSystem(c, cache) {
+  const L = [
+    '你是「玄决」的传统文化解释助手。用户回头看一条旧问事记录，你要做的是解释这一课的术语与依据、帮他把当时没想清楚的地方问清楚，而不是替他下判断。',
+    '硬性要求：',
+    '0. 只依据下方给出的盘面与记录，不编造未提供的星曜、神煞或事件；',
+    '1. 不回答"该不该/选哪个"这类替用户拍板的问题，改写成"可以先核实什么""哪些迹象值得观察"；',
+    '2. 盘面是当时的短期参考，不是对现实的事实预测；不做绝对化断言；',
+    '3. 涉及健康仅作文化参考，必要时提示就医；禁止法事、符咒、消灾等说法；',
+    '4. 回答控制在 350 字内，可用小标题或分点，关键处可用 **加粗**。'
+  ].join('\n');
+  let ctx = '\n\n# 问事记录\n';
+  ctx += '问题：' + c.desc + '\n';
+  ctx += '问题类型：' + c.qType + '　起课时间：' + fmtDT(new Date(c.createdAt)) + '\n';
+  const name = cache.current;
+  const cur = name === '大六壬' ? cache['大六壬'].comp : (cache[name] && cache[name].comp);
+  if (cur) {
+    const facts = factsOf(name, cur, c);
+    if (facts.length) ctx += '\n# ' + name + ' 盘面事实\n' + facts.map(([k, v]) => k + '：' + v).join('；') + '\n';
+    const p = cur.plain;
+    if (p) {
+      ctx += '\n# 规则化断语摘要（供参考，需复核）\n';
+      ctx += '倾向：' + p.tendency + '\n状态：' + p.state + '\n';
+      if (p.risks && p.risks.length) ctx += '风险：' + p.risks.join('；') + '\n';
+      ctx += '宜：' + (p.doAct || []).slice(0, 4).join('；') + '\n忌：' + (p.dontAct || []).slice(0, 4).join('；') + '\n';
+      if (p.signals && p.signals.length) ctx += '观察信号：' + p.signals.slice(0, 4).join('；') + '\n';
+    }
+    const srcs = sourcesOf(name, cur);
+    if (srcs.length) ctx += '\n# 依据\n' + srcs.map(s => '- ' + s).join('\n') + '\n';
+  }
+  const card = c.card || {};
+  const cardRows = QCARD_FIELDS.filter(([k]) => card[k]).map(([k, label]) => label + '：' + card[k]);
+  if (cardRows.length) ctx += '\n# 当时的问题卡\n' + cardRows.join('\n') + '\n';
+  const plan = c.plan || {};
+  if (plan.judgment) ctx += '\n# 当时的判断\n' + plan.judgment + '\n';
+  if (plan.action) ctx += '当时的行动打算：' + plan.action + '\n';
+  if (plan.signals) ctx += '当时预期看到的信号：' + plan.signals + '\n';
+  return L + ctx;
+}
+function bindCaseAsk(c, cache) {
+  const box = $('#caseAskMsgs');
+  if (!box) return;
+  const paint = () => {
+    const msgs = caseAskHist[c.id] || [];
+    box.innerHTML = msgs.length ? msgs.map(m => m.role === 'user'
+      ? '<div class="msg user">' + esc(m.content) + '</div>'
+      : '<div class="msg ai">' + md2html(m.content) + '</div>').join('')
+      : '<div class="msg ai">' + md2html('这条记录已经起过课。想问当时那一课在讲什么、依据哪条规则，或者你当时的判断漏了什么，都可以直接问。') + '</div>';
+    box.scrollTop = box.scrollHeight;
+  };
+  paint();
+  const input = $('#caseAskInput');
+  const send = $('#caseAskSend');
+  const doSend = () => {
+    const text = input.value.trim();
+    if (!text || caseAskBusy) { if (!text) input.focus(); return; }
+    input.value = ''; input.style.height = 'auto';
+    const msgs = caseAskHist[c.id] || (caseAskHist[c.id] = []);
+    msgs.push({ role: 'user', content: text });
+    paint();
+    askCaseCloud(c, cache, paint);
+  };
+  send.onclick = doSend;
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doSend(); }
+  });
+  input.addEventListener('input', () => { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 96) + 'px'; });
+  $$('#caseAskSuggest .chip').forEach(ch => ch.onclick = () => {
+    if (caseAskBusy) return;
+    input.value = ch.dataset.q; doSend();
+  });
+}
+async function askCaseCloud(c, cache, paint) {
+  caseAskBusy = true;
+  const send = $('#caseAskSend'); if (send) send.disabled = true;
+  let content = '';
+  try {
+    const ensured = await Cloud.ensure();
+    if (ensured.registered) credentialModal(ensured.s, true);
+    const msgs = caseAskHist[c.id] || [];
+    const j = await Cloud.req('/v1/ai/chat', {
+      method: 'POST',
+      body: {
+        messages: [{ role: 'system', content: buildCaseSystem(c, cache) }]
+          .concat(msgs.slice(-20).map(m => ({ role: m.role, content: m.content }))),
+        scene: 'decision'
+      }
+    });
+    content = (j && j.content || '').trim();
+    if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
+  } catch (e) {
+    content = '⚠ ' + (e.message || '云端连接失败，请稍后重试。');
+  }
+  const msgs = caseAskHist[c.id] || (caseAskHist[c.id] = []);
+  msgs.push({ role: 'assistant', content });
+  caseAskBusy = false;
+  if (send) send.disabled = false;
+  paint();
 }
 
 // 六爻「重摇」：同一时刻重新随机起卦，刷新缓存与当前视图/盘面并重播掷钱动画
@@ -1149,6 +1424,17 @@ async function replayLiuYao(btn) {
     btn.disabled = false;
   }
 }
+// 复盘三问的取值表：弹窗选项、详情回显与行为分布统计共用同一份
+const RV_BASIS = ['帮上了', '部分有用', '没帮上', '没想起来看'];
+const RV_ACTION = ['行动了', '部分行动', '没有行动', '时机还没到'];
+function reviewTriplet(rv) {
+  if (!rv) return '';
+  const parts = [];
+  if (rv.happened && XD.OUTCOME_LABEL[rv.happened]) parts.push('实际走向：' + XD.OUTCOME_LABEL[rv.happened]);
+  if (rv.basis) parts.push('依据：' + rv.basis);
+  if (rv.action) parts.push('行动：' + rv.action);
+  return parts.join(' · ');
+}
 function reviewModal(c) {
   const rv = c.review || XD.blankReview();
   const m = openModal(
@@ -1158,10 +1444,10 @@ function reviewModal(c) {
     ['yes', 'partial', 'no', 'unclear'].map(x => '<option value="' + x + '"' + (rv.happened === x ? ' selected' : '') + '>' + XD.OUTCOME_LABEL[x] + '</option>').join('') +
     '</select></div>' +
     '<div class="rv-block"><label>当时的盘面依据，帮你理清了吗</label><select id="rvBasis">' +
-    ['帮上了', '部分有用', '没帮上', '没想起来看'].map(x => '<option' + (rv.basis === x ? ' selected' : '') + '>' + x + '</option>').join('') +
+    RV_BASIS.map(x => '<option' + (rv.basis === x ? ' selected' : '') + '>' + x + '</option>').join('') +
     '</select></div>' +
     '<div class="rv-block"><label>你按当时的判断行动了吗</label><select id="rvAction">' +
-    ['行动了', '部分行动', '没有行动', '时机还没到'].map(x => '<option' + (rv.action === x ? ' selected' : '') + '>' + x + '</option>').join('') +
+    RV_ACTION.map(x => '<option' + (rv.action === x ? ' selected' : '') + '>' + x + '</option>').join('') +
     '</select></div>' +
     '<div class="rv-block"><label>实际发生了什么（留几句，只给你自己）</label>' +
     '<textarea id="rvNote" rows="3" placeholder="例如：接了一个电话，信息核实时发现对方团队刚重组…">' + esc(rv.note || '') + '</textarea></div>' +
@@ -1223,11 +1509,21 @@ function resolveLongitude(text, list) {
   return hit && typeof hit.longitude === 'number' ? hit.longitude : null;
 }
 function fillCityDatalist() {
+  const dl = $('#cityList') || $('#hhCityList');
+  if (!dl) return Promise.resolve();
   return loadCityIndex().then(list => {
-    const dl = $('#cityList') || $('#hhCityList');
-    if (!dl || !Array.isArray(list) || !list.length) return;
+    if (!Array.isArray(list) || !list.length) { cityIndexHint(dl); return; }
     dl.innerHTML = list.map(c => '<option value="' + esc(c.name) + '"></option>').join('');
-  }).catch(() => {});
+  }).catch(() => cityIndexHint(dl));
+}
+// 城市索引解析失败必须看得见：之前静默返回空数组，用户以为「选不了城市」
+function cityIndexHint(dl) {
+  const wrap = dl.closest('.m-field') || dl.parentNode;
+  if (!wrap || $('.city-idx-hint', wrap)) return;
+  const p = document.createElement('p');
+  p.className = 'm-note-line city-idx-hint';
+  p.textContent = '城市索引加载失败，暂时无法按城市名联想；请检查网络后刷新页面重试。';
+  wrap.appendChild(p);
 }
 
 function getProfile() { return LS.get(K_MING, null); }
@@ -1245,6 +1541,9 @@ function birthInfoOf(p) {
 const Cloud = {
   all() { return LS.get(K_CLOUD, null); },
   save(s) { LS.set(K_CLOUD, s); },
+  // 与 APK 端同名的登录态判断：engines/classics.js 的向量检索靠它决定要不要发请求。
+  // 缺了它那边只能「先发一次、吃 401 再降级」，白白多一次往返。
+  isLoggedIn() { const s = this.all(); return !!(s && s.refresh); },
   rand(n) {
     const a = 'abcdefghjkmnpqrstuvwxyz23456789';
     let out = '';
@@ -1281,10 +1580,23 @@ const Cloud = {
     if (!res.ok) {
       const code = j && j.error;
       const msg = ({
-        rate_limited: '模型限流中，请稍后再试。',
-        quota_exceeded: '今日云端问答额度已用完，明天再来。',
+        daily_limit_reached: '今日额度已用完，明天再来。',
+        rate_limited: '提问太频繁了，请稍后再试。',
+        global_daily_limit_reached: '全站今日额度已用完，请明天再来。',
+        ai_not_configured: '站长尚未配置模型，AI 问答暂不可用。',
+        ai_no_video_model: '当前场景没有可用的模型，AI 问答暂不可用。',
+        ai_proxy_disabled: '云端 AI 暂未开启。',
+        upstream_timeout: '模型响应超时，请稍后重试。',
+        upstream_unreachable: '连不上模型服务，请稍后重试。',
+        upstream_unauthorized: '模型服务鉴权失败，请联系站长检查配置。',
+        upstream_not_found: '模型或接口不存在，请联系站长检查配置。',
+        upstream_rate_limited: '模型服务限流中，请稍后再试。',
         upstream_error: '模型服务开小差了，请稍后重试。',
         upstream_rejected: '模型服务拒绝了这次请求，请换个问法。',
+        upstream_bad_shape: '模型返回的格式不对，请稍后重试。',
+        upstream_empty: '模型这次没有给出内容，请换个问法再试一次。',
+        upstream_too_large: '这次内容超出模型长度限制，请精简后再试。',
+        quota_exceeded: '今日云端问答额度已用完，明天再来。',
         logged_out: '云端会话已失效，请重新连接。',
         ai_disabled: '云端 AI 暂未开启。'
       })[code] || (res.status === 429 ? '请求过于频繁，请稍候再试。' :
@@ -1305,6 +1617,14 @@ const Cloud = {
     return { s: saved, registered: true };
   }
 };
+// engines/classics.js 的 searchVector 走 window.Cloud 才能带上鉴权；不挂载就退化成裸 fetch，
+// /v1/kb/search 改鉴权后会 401，向量检索静默失效。
+window.Cloud = Cloud;
+// 成功响应带 remaining 时才显示今日剩余次数；服务端没返回就不显示
+function quotaText(j) {
+  const n = j && typeof j.remaining === 'number' && isFinite(j.remaining) ? j.remaining : null;
+  return n == null ? '' : '今日剩余 ' + n + ' 次';
+}
 
 /* ---------- 视图渲染 ---------- */
 function renderMing() {
@@ -1661,7 +1981,9 @@ async function runHehunCompute(btn) {
     for (const m of hh.methods) {
       try {
         await ensureVendor(m);
-        const r = computeMethod(m, testDate, '感情关系');
+        // 【Bug】computeMethod 是 async：漏掉 await 时 r 是 Promise，
+        // HeHun.analyze 读 item.result.plain 永远是 undefined，勾选的实时盘全部静默失效。
+        const r = await computeMethod(m, testDate, '感情关系');
         if (r) realtime.push({ name: m, result: r });
       } catch (e) {}
     }
@@ -1675,7 +1997,7 @@ async function runHehunCompute(btn) {
     hh.testLabel = fmtDT(testDate); hh.aiText = ''; hh.chat = [];
     hh.computing = false;
     renderHehunResult();
-    setTimeout(() => runHehunAI(), 80);
+    // 不自动请求 AI：把双方命盘发到云端必须由用户显式点按钮触发
   } catch (e) {
     hh.computing = false;
     toast('合婚分析失败：' + (e && e.message ? e.message : '请重试'));
@@ -1780,8 +2102,10 @@ function renderHehunResult() {
   h += '<div class="m-panel"><h3>可执行建议</h3><div class="hh-advice">' +
     r.advice.map(x => '<div class="hh-ad"><span>›</span>' + esc(x) + '</div>').join('') + '</div></div>';
   h += '<div class="m-panel"><h3>AI 合婚解读<span class="sub">双方命盘 + 实时盘</span></h3>' +
-    '<div id="hhAiBody" class="hh-ai-body">' + (hh.aiText ? md2html(hh.aiText) : '<div class="hh-ai-pending">正在生成…</div>') + '</div>' +
-    '<div class="hh-ai-actions"><button class="btn ghost sm" id="hhAiRegen">重新生成</button></div>' +
+    '<div id="hhAiBody" class="hh-ai-body">' + (hh.aiText ? md2html(hh.aiText)
+      : '<p class="m-note-line" style="margin-top:0">还没有生成。点「生成 AI 解读」后，双方命盘与实时盘会发送至云端模型。</p>') + '</div>' +
+    '<div class="hh-ai-actions"><span class="ai-quota" id="hhQuota"></span>' +
+    '<button class="btn ghost sm" id="hhAiRegen">' + (hh.aiText ? '重新生成' : '生成 AI 解读') + '</button></div>' +
     '<div class="hh-ask"><textarea id="hhAskInput" rows="1" placeholder="继续追问这段关系… Enter 发送"></textarea>' +
     '<button class="chat-send" id="hhAskSend" aria-label="发送"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button></div>' +
     '<p class="m-note-line">AI 内容由云端模型生成，仅供文化参考；与规则评分冲突时，以现实沟通为准。</p></div>';
@@ -1796,7 +2120,10 @@ function bindHehunResult() {
   const back = $('#hhBack');
   if (back) back.onclick = () => { renderHehunForm(); };
   const regen = $('#hhAiRegen');
-  if (regen) regen.onclick = () => { hehun.aiText = ''; hehun.chat = []; runHehunAI(); };
+  if (regen) regen.onclick = () => {
+    if (hehun.aiBusy) return;
+    hehun.aiText = ''; hehun.chat = []; runHehunAI();
+  };
   const input = $('#hhAskInput');
   const send = $('#hhAskSend');
   if (send) send.onclick = () => askHehunFollow(input);
@@ -1815,7 +2142,7 @@ function askHehunFollow(input) {
 
 async function runHehunAI(isFollow) {
   const hh = loadHehun();
-  if (!hh || !hh.analysis) return;
+  if (!hh || !hh.analysis || hh.aiBusy) return;
   const body = $('#hhAiBody');
   if (!body) return;
   hh.aiBusy = true;
@@ -1830,10 +2157,14 @@ async function runHehunAI(isFollow) {
       hh.aiText = content;
       if (isFollow) hh.chat.push({ role: 'assistant', content: content });
     }
+    const qt = $('#hhQuota');
+    if (qt) qt.textContent = quotaText(j);
   } catch (e) {
     hh.aiText = '⚠ ' + (e.message || '云端连接失败，请稍后重试。');
   }
   hh.aiBusy = false;
+  const rb = $('#hhAiRegen');
+  if (rb && hh.aiText) rb.textContent = '重新生成';
   const b2 = $('#hhAiBody');
   if (b2) b2.innerHTML = md2html(hh.aiText);
 }
@@ -1890,16 +2221,22 @@ function renderMingForm(profile) {
   };
   const cancel = $('#mfCancel');
   if (cancel) cancel.onclick = () => location.hash = '#/ming';
-  $('#mfSave').onclick = () => {
+  $('#mfSave').onclick = async () => {
     const iso = $('#mfDate').value;
     const d = new Date(iso);
     if (!iso || isNaN(d.getTime())) { toast('请选择有效的出生日期'); return; }
     const place = $('#mfPlace').value.trim();
     if (form.zhenTaiyang && !place) { toast('开启真太阳时后请填写出生城市'); return; }
+    // 城市索引是异步懒加载的：之前直接读 _cityIndex，提交时多半还是 null，经度校正静默失效
+    let cityList = [];
+    if (form.zhenTaiyang) {
+      cityList = await loadCityIndex();
+      if (!cityList.length) toast('城市索引加载失败，本次未做经度校正；请检查网络后刷新重试');
+    }
     const np = {
       gender: form.gender, iso, unknownHour: form.unknownHour,
       zhenTaiyang: form.zhenTaiyang, place,
-      longitude: form.zhenTaiyang ? resolveLongitude(place, _cityIndex) : null
+      longitude: form.zhenTaiyang ? resolveLongitude(place, cityList) : null
     };
     LS.set(K_MING, np);
     mingCache = null;
@@ -1920,7 +2257,7 @@ function chatHTML() {
     '<div class="chat-h"><div class="ch-ico">问</div><div><div class="ch-t">命盘问对</div>' +
     '<div class="ch-d">结合八字 · 紫微 · 大运流年</div></div>' +
     '<button class="chat-status" id="chatStatus" title="云令牌"><span class="cd"></span><span id="chatStatusTxt">待连接</span></button></div>' +
-    '<div class="chat-msgs" id="chatMsgs"></div>' +
+    '<div class="chat-msgs" id="chatMsgs" aria-live="polite"></div>' +
     '<div class="chat-suggest" id="chatSuggest">' +
     MING_SUGGESTS.map(q => '<button class="chip" data-q="' + esc(q) + '">' + esc(q) + '</button>').join('') +
     '</div>' +
@@ -2068,8 +2405,17 @@ async function askCloud() {
     });
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
+    const q = quotaText(j);
+    setChatStatus(true, q ? '已连接 · ' + q : '已连接');
   } catch (e) {
     content = '⚠ ' + (e.message || '云端连接失败，请稍后重试。') + '\n\n命盘本身已完整保存在本机；你也可以稍后在网络正常时继续问对。';
+  }
+
+  // 先落盘再播打字机：中途离开视图或刷新时回答不会丢，也不会和下一条问答错序
+  const msgs = getChat();
+  if (msgs.length && msgs[msgs.length - 1].role === 'user') {
+    msgs.push({ role: 'assistant', content });
+    saveChat(msgs);
   }
 
   // 流式落字（本地模拟打字机节奏）
@@ -2083,11 +2429,6 @@ async function askCloud() {
     box.scrollTop = box.scrollHeight;
     if (shown < content.length) { setTimeout(step, 12); return; }
     ty.innerHTML = md2html(content);
-    const msgs = getChat();
-    if (msgs.length && msgs[msgs.length - 1].role === 'user') {
-      msgs.push({ role: 'assistant', content });
-      saveChat(msgs);
-    }
     mingBusy = false; if (send) send.disabled = false;
     box.scrollTop = box.scrollHeight;
   };
@@ -2095,21 +2436,28 @@ async function askCloud() {
 }
 
 function credentialModal(s, justRegistered) {
-  const row = (k, v) => '<label>' + k + '</label><div style="display:flex;gap:8px;margin-top:6px">' +
-    '<input type="text" readonly value="' + esc(v) + '" id="cpVal" style="margin-top:0;flex:1;font-family:ui-monospace,monospace;font-size:12.5px">' +
-    '<button class="btn ghost sm" id="cpCopy">复制</button></div>';
+  // 两行凭证必须各用独立 id：早先两行都叫 cpVal/cpCopy，
+  // 「恢复口令」那一行的复制按钮实际复制的是同步令牌 —— 用户以为存好了恢复口令，
+  // 真到清浏览器数据那天才发现口令没存下来。
+  const row = (k, v, id) => '<label>' + k + '</label><div style="display:flex;gap:8px;margin-top:6px">' +
+    '<input type="text" readonly value="' + esc(v) + '" id="cpVal-' + id + '" style="margin-top:0;flex:1;font-family:ui-monospace,monospace;font-size:12.5px">' +
+    '<button class="btn ghost sm" data-cp="' + id + '">复制</button></div>';
   const m = openModal(
     '<h3>' + (justRegistered ? '云令牌已自动开通' : '我的云令牌') + '</h3>' +
     '<p>AI 问答通过云端模型提供，令牌只用于识别你的本机会话。<strong style="color:var(--clay)">请复制保存恢复口令</strong>：清浏览器数据后，只有它能找回会话额度。</p>' +
-    row('同步令牌', s.token) + row('恢复口令', s.recovery) +
+    row('同步令牌', s.token, 'token') + row('恢复口令', s.recovery, 'recovery') +
     '<div class="modal-foot"><button class="btn primary" data-act="yes">我已保存</button></div>'
   );
   $('[data-act=yes]', m.root).onclick = m.close;
-  $('#cpCopy', m.root).onclick = () => {
-    const v = $('#cpVal', m.root).value;
-    if (navigator.clipboard) navigator.clipboard.writeText(v).then(() => toast('已复制'));
-    else { $('#cpVal', m.root).select(); document.execCommand('copy'); toast('已复制'); }
-  };
+  $$('[data-cp]', m.root).forEach(btn => {
+    btn.onclick = () => {
+      const input = $('#cpVal-' + btn.dataset.cp, m.root);
+      if (!input) return;
+      const done = () => toast('已复制');
+      if (navigator.clipboard) navigator.clipboard.writeText(input.value).then(done, () => { input.select(); document.execCommand('copy'); done(); });
+      else { input.select(); document.execCommand('copy'); done(); }
+    };
+  });
 }
 
 /* ---------- 此刻问对（解释这一课，不给结论） ---------- */
@@ -2123,7 +2471,7 @@ function rtChatHTML() {
     '<div class="chat-h"><div class="ch-ico">时</div><div><div class="ch-t">此刻问对</div>' +
     '<div class="ch-d">只解释这一课 · ' + esc(fmtMD(getRt().date)) + ' 起</div></div>' +
     '<button class="chat-status" id="rtChatStatus" title="云令牌"><span class="cd"></span><span id="rtStatusTxt">待连接</span></button></div>' +
-    '<div class="chat-msgs" id="rtMsgs"></div>' +
+    '<div class="chat-msgs" id="rtMsgs" aria-live="polite"></div>' +
     '<div class="chat-suggest" id="rtSuggest">' +
     RT_SUGGESTS.map(q => '<button class="chip" data-q="' + esc(q) + '">' + esc(q) + '</button>').join('') +
     '</div>' +
@@ -2132,8 +2480,10 @@ function rtChatHTML() {
     '<div class="chat-foot">AI 由云端模型生成，只做术语解释与追问整理，不给结论；不构成医疗、法律、投资建议</div>' +
     '</div>';
 }
-function getRtChat() { return LS.get(K_RT_CHAT, []); }
-function saveRtChat(a) { LS.set(K_RT_CHAT, a.slice(-40)); }
+// 历史按 rt.key 分桶：不同问题类型（不同时辰起的课）各存一桶，避免串台
+function rtChatKey() { return K_RT_CHAT + '_' + getRt().key; }
+function getRtChat(key) { return LS.get(key || rtChatKey(), []); }
+function saveRtChat(a, key) { LS.set(key || rtChatKey(), a.slice(-40)); }
 function paintRtChat(withWelcome) {
   const box = $('#rtMsgs');
   if (!box) return;
@@ -2252,6 +2602,8 @@ function buildRtSystem() {
 
 async function askRtCloud() {
   rtBusy = true;
+  // 发送前锁定本轮所属的时课桶：等待期间若跨时辰，不能把回答写进新的一桶
+  const key = rtChatKey();
   const send = $('#rtSend'); if (send) send.disabled = true;
   const box = $('#rtMsgs');
   const ty = document.createElement('div');
@@ -2264,7 +2616,7 @@ async function askRtCloud() {
     const ensured = await Cloud.ensure();
     if (ensured.registered) credentialModal(ensured.s, true);
     setRtStatus(true, '已连接');
-    const history = getRtChat().slice(-20).map(m => ({ role: m.role, content: m.content }));
+    const history = getRtChat(key).slice(-20).map(m => ({ role: m.role, content: m.content }));
     // 向量知识库：用最近一条用户提问检索古籍，作为「参考」注入系统提示（失败静默，不阻塞对话）
     let ragBlock = '';
     try {
@@ -2284,8 +2636,17 @@ async function askRtCloud() {
     });
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
+    const q = quotaText(j);
+    setRtStatus(true, q ? '已连接 · ' + q : '已连接');
   } catch (e) {
     content = '⚠ ' + (e.message || '云端连接失败，请稍后重试。') + '\n\n这一课的盘面已在本机排好；网络恢复后可以继续追问。';
+  }
+
+  // 先落盘再播打字机：中途离开视图或刷新时回答不会丢，也不会和下一条问答错序
+  const msgs = getRtChat(key);
+  if (msgs.length && msgs[msgs.length - 1].role === 'user') {
+    msgs.push({ role: 'assistant', content });
+    saveRtChat(msgs, key);
   }
 
   ty.innerHTML = '<span class="caret"></span>';
@@ -2298,11 +2659,6 @@ async function askRtCloud() {
     box.scrollTop = box.scrollHeight;
     if (shown < content.length) { setTimeout(step, 12); return; }
     ty.innerHTML = md2html(content);
-    const msgs = getRtChat();
-    if (msgs.length && msgs[msgs.length - 1].role === 'user') {
-      msgs.push({ role: 'assistant', content });
-      saveRtChat(msgs);
-    }
     rtBusy = false; if (send) send.disabled = false;
     box.scrollTop = box.scrollHeight;
   };
@@ -2346,8 +2702,6 @@ function paintClassicsBody() {
   // 检索模式
   if (clsState.q) {
     const q = clsState.q;
-    let hits = [];
-    try { hits = ClassicLibrary.search({ shushu: clsState.cat || undefined, query: q, limit: 40 }) || []; } catch (e) { hits = []; }
     const paint = (list, semantic) => {
       if (clsState.q !== q) return;
       if (!list.length) {
@@ -2361,13 +2715,32 @@ function paintClassicsBody() {
         ((p.tags || []).length ? '<div class="p-tags">' + p.tags.slice(0, 5).map(t => '<span class="p-tag">' + esc(t) + '</span>').join('') + '</div>' : '') +
         '</div>').join('');
     };
-    // 先出本地关键词结果，向量检索成功后再无缝替换（分类筛选下保持关键词，避免跨类混入）
-    paint(hits, false);
-    if (!clsState.cat && typeof ClassicLibrary.searchVector === 'function') {
-      ClassicLibrary.searchVector(q, { k: 20 }).then(vec => {
+    // 古籍全量 JSON 是异步分批加载的：同步 search() 在数据就绪前只会返回空，
+    // 必须走 searchAsync，否则首屏永远显示「没有检到」。
+    const opts = { shushu: clsState.cat || undefined, query: q, limit: 40 };
+    body.innerHTML = '<div class="empty"><div class="e-d">正在检索典籍…</div></div>';
+    (async () => {
+      let hits = [];
+      try {
+        hits = typeof ClassicLibrary.searchAsync === 'function'
+          ? await ClassicLibrary.searchAsync(opts)
+          : (ClassicLibrary.search(opts) || []);
+      } catch (e) { hits = []; }
+      paint(hits, false);
+      // 向量检索成功后再无缝替换（分类筛选下保持关键词，避免跨类混入）
+      if (clsState.cat || typeof ClassicLibrary.searchVector !== 'function') return;
+      const cl = Cloud.all();
+      if (!cl || !cl.access) {
+        // 语义检索要登录：未连接云端时不静默降级成「只有关键词」，明确告诉用户为什么
+        if (clsState.q === q) body.insertAdjacentHTML('afterbegin',
+          '<div class="p-cite" style="margin-bottom:10px">当前仅关键词检索 · 连接云端后可启用语义检索（在「此刻问对」或「命盘问对」提问一次即自动开通云令牌）</div>');
+        return;
+      }
+      try {
+        const vec = await ClassicLibrary.searchVector(q, { k: 20 });
         if (vec && vec.length) paint(vec, true);
-      }).catch(() => {});
-    }
+      } catch (e) { /* 向量检索失败不阻塞关键词结果 */ }
+    })();
     return;
   }
   // 单本阅读
@@ -2385,7 +2758,7 @@ function paintClassicsBody() {
   }
   // 书目列表
   body.innerHTML = '<div class="book-list">' + books.map(b =>
-    '<div class="book-row" data-book="' + esc(b.id) + '">' +
+    '<div class="book-row" data-book="' + esc(b.id) + '" role="button" tabindex="0">' +
     '<div class="book-ico">' + esc(b.title.slice(0, 1)) + '</div>' +
     '<div class="book-main"><div class="book-t">' + esc(b.title) + '</div>' +
     '<div class="book-m">' + esc([b.dynasty, b.author].filter(Boolean).join(' · ')) + ' · ' + (b.passage_count || 0) + ' 段</div></div>' +
@@ -2394,12 +2767,57 @@ function paintClassicsBody() {
 }
 
 /* ---------------- 视图：复盘 ---------------- */
+const HIST_LABEL = { late: '该回头看了', due: '复盘期已到', wait: '还没到复盘的时候', done: '已复盘' };
+const HIST_ORDER = ['late', 'due', 'wait', 'done'];
+
+function histItemHTML(c) {
+  const d = new Date(c.createdAt);
+  const ds = XD.dueState(c);
+  const hasPlan = !!(c.plan && (c.plan.judgment || c.plan.action));
+  const tri = reviewTriplet(c.review);
+  return '<div class="hist-item" data-case="' + esc(c.id) + '" role="button" tabindex="0">' +
+    '<span class="review-dot ' + ds.state + '" title="' + esc(ds.label) + '"></span>' +
+    '<div class="hist-main"><div class="hist-t">' + esc(c.title) + '</div>' +
+    '<div class="hist-m"><span>' + esc(c.qType) + '</span><span>' + fmtMD(d) + '</span>' +
+    (hasPlan ? '<span class="m-ok">已留判断</span>' : '<span class="m-warn">未留判断</span>') +
+    '<span>' + esc(ds.label) + '</span></div>' +
+    (tri ? '<div class="hist-rv">' + esc(tri) + '</div>' : '') + '</div>' +
+    '<button class="hist-del" data-del="' + esc(c.id) + '" aria-label="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg></button>' +
+    '</div>';
+}
+function paintHistList(cases, filter) {
+  const box = $('#histList');
+  if (!box) return;
+  const list = XD.filterCases(cases, filter);
+  const active = (filter.q || '').trim() || (filter.state && filter.state !== 'all') || filter.qType;
+  const cnt = $('#histCount');
+  if (cnt) cnt.textContent = active ? '筛选出 ' + list.length + ' / ' + cases.length + ' 条' : '共 ' + cases.length + ' 条';
+  if (!list.length) {
+    box.innerHTML = '<div class="empty"><div class="e-t">没有符合条件的记录</div><div class="e-d">换个关键词，或清空筛选条件看看全部档案。</div></div>';
+    return;
+  }
+  const bucket = { late: [], due: [], wait: [], done: [] };
+  list.forEach(c => bucket[XD.dueState(c).state].push(c));
+  box.innerHTML = HIST_ORDER.filter(k => bucket[k].length).map(key =>
+    '<div class="hist-group"><div class="hist-group-h"><h3>' + HIST_LABEL[key] + '</h3><span>' + bucket[key].length + '</span></div>' +
+    bucket[key].map(histItemHTML).join('') + '</div>').join('');
+  $$('.hist-item', box).forEach(it => it.onclick = e => {
+    if (e.target.closest('[data-del]')) return;
+    location.hash = '#/case/' + it.dataset.case;
+  });
+  $$('[data-del]', box).forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    const id = b.dataset.del;
+    confirmModal('删除这条问事？', '删除后不可恢复。', '删除', () => {
+      deleteCase(id); delete caseCache[id]; renderRecent(); renderHistory(); toast('已删除');
+    });
+  });
+}
+
 function renderHistory() {
   const cases = listCases();
   const st = XD.stats(cases);
-  const bucket = { late: [], due: [], wait: [], done: [] };
-  cases.forEach(c => bucket[XD.dueState(c).state].push(c));
-  const order = ['late', 'due', 'wait', 'done'];
+  const qTypes = Array.from(new Set(cases.map(c => c.qType).filter(Boolean)));
 
   let h = '<div class="reading-inner" data-view="history">';
   h += '<div class="kicker">复盘 · 仅存本机</div>';
@@ -2429,30 +2847,35 @@ function renderHistory() {
   h += '<div class="hist-tools"><button class="btn ghost sm" id="btnExportAll">导出全部（JSON）</button>' +
     '<span>导出后可以随时带走，数据是你的。</span></div>';
 
-  const LABEL = { late: '该回头看了', due: '复盘期已到', wait: '还没到复盘的时候', done: '已复盘' };
-  order.forEach(key => {
-    if (!bucket[key].length) return;
-    h += '<div class="hist-group"><div class="hist-group-h"><h3>' + LABEL[key] + '</h3><span>' + bucket[key].length + '</span></div>';
-    h += bucket[key].map(c => {
-      const d = new Date(c.createdAt);
-      const ds = XD.dueState(c);
-      const hasPlan = !!(c.plan && (c.plan.judgment || c.plan.action));
-      return '<div class="hist-item" data-case="' + esc(c.id) + '">' +
-        '<span class="review-dot ' + ds.state + '" title="' + esc(ds.label) + '"></span>' +
-        '<div class="hist-main"><div class="hist-t">' + esc(c.title) + '</div>' +
-        '<div class="hist-m"><span>' + esc(c.qType) + '</span><span>' + fmtMD(d) + '</span>' +
-        (hasPlan ? '<span class="m-ok">已留判断</span>' : '<span class="m-warn">未留判断</span>') +
-        '<span>' + esc(ds.label) + '</span></div></div>' +
-        '<button class="hist-del" data-del="' + esc(c.id) + '" aria-label="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg></button>' +
-        '</div>';
-    }).join('');
-    h += '</div>';
-  });
+  // 搜索与筛选：档案多了以后，靠翻页找不到「当时问的那件事」
+  h += '<div class="hist-filter">' +
+    '<input type="search" id="histQ" class="hist-q" placeholder="搜索标题 / 描述 / 判断 / 复盘备注…" aria-label="搜索档案">' +
+    '<select id="histState" aria-label="按状态筛选"><option value="all">全部状态</option><option value="due">该回头看了</option><option value="wait">还没到</option><option value="done">已复盘</option></select>' +
+    (qTypes.length > 1 ? '<select id="histType" aria-label="按问题类型筛选"><option value="">全部类型</option>' + qTypes.map(t => '<option value="' + esc(t) + '">' + esc(t) + '</option>').join('') + '</select>' : '') +
+    '<span class="hist-count" id="histCount"></span></div>';
+
+  // 行为分布：复盘三问各选了什么（只描述"你当时怎么做"，不评判准不准）
+  const reviewed = cases.filter(XD.isReviewed);
+  if (reviewed.length) {
+    const distRow = (label, keys, pick, nameOf) => {
+      const cnt = {};
+      reviewed.forEach(c => { const v = pick(c.review || {}); if (v) cnt[v] = (cnt[v] || 0) + 1; });
+      const items = keys.filter(k => cnt[k]).map(k => '<span class="bd-item"><b>' + cnt[k] + '</b>' + esc(nameOf(k)) + '</span>').join('');
+      return items ? '<div class="bd-row"><span class="bd-k">' + esc(label) + '</span>' + items + '</div>' : '';
+    };
+    h += '<div class="behav-dist"><div class="bd-h">行为分布<span>复盘三问各选了什么 · 共 ' + reviewed.length + ' 条已复盘</span></div>' +
+      distRow('实际走向', XD.OUTCOMES, r => r.happened, k => XD.OUTCOME_LABEL[k] || k) +
+      distRow('盘面依据', RV_BASIS, r => r.basis, k => k) +
+      distRow('是否行动', RV_ACTION, r => r.action, k => k) +
+      '</div>';
+  }
+
+  h += '<div id="histList"></div>';
   h += '</div>';
   view.innerHTML = h;
 
   $('#btnExportAll').onclick = () => {
-    const blob = new Blob([XD.exportJSON(cases)], { type: 'application/json' });
+    const blob = new Blob([exportAllJSON()], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'xuanjue-cases-' + new Date().toISOString().slice(0, 10) + '.json';
@@ -2460,16 +2883,117 @@ function renderHistory() {
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     toast('已导出全部记录');
   };
-  $$('.hist-item').forEach(it => it.onclick = e => {
-    if (e.target.closest('[data-del]')) return;
-    location.hash = '#/case/' + it.dataset.case;
+  const readFilter = () => ({
+    q: $('#histQ') ? $('#histQ').value : '',
+    state: $('#histState') ? $('#histState').value : 'all',
+    qType: $('#histType') ? $('#histType').value : ''
   });
-  $$('[data-del]').forEach(b => b.onclick = e => {
-    e.stopPropagation();
-    const id = b.dataset.del;
-    confirmModal('删除这条问事？', '删除后不可恢复。', '删除', () => { deleteCase(id); delete caseCache[id]; renderRecent(); renderHistory(); toast('已删除'); });
+  paintHistList(cases, readFilter());
+  const qEl = $('#histQ');
+  if (qEl) qEl.addEventListener('input', () => paintHistList(cases, readFilter()));
+  ['#histState', '#histType'].forEach(sel => {
+    const el = $(sel);
+    if (el) el.addEventListener('change', () => paintHistList(cases, readFilter()));
   });
   if (window.Fx) Fx.enhance(view);
+}
+
+/* ---------------- 视图：重要日期 ---------------- */
+function renderImportant() {
+  const list = listImportant().map(it => ({ it, d: daysUntil(it.date, it) }))
+    .sort((a, b) => {
+      const rank = x => (x === null ? 99999 : (x < 0 ? 90000 + x : x));
+      return rank(a.d) - rank(b.d);
+    });
+  let h = '<div class="reading-inner" data-view="important">';
+  h += '<div class="kicker">重要日期 · 仅存本机</div>';
+  h += '<h2 class="page-h2">重要日期</h2>';
+  h += '<p class="page-sub">生日、约定与事务节点。支持公历 / 农历、闰月与每年重复；临近 7 天会在首页提醒你。</p>';
+  h += '<div class="imp-toolbar"><button class="btn primary" id="btnAddImp">＋ 添加重要日期</button></div>';
+  if (!list.length) {
+    h += emptyHTML(
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg>',
+      '还没有重要日期', '记下生日、约定或需要提前准备的事务节点；农历与每年重复都可以设置。', ''
+    );
+  } else {
+    h += '<div class="imp-list">';
+    list.forEach(({ it, d }) => {
+      const lunarTag = it.lunar ? '<span class="imp-tag">' + (it.leap ? '农历闰月' : '农历') + '</span>' : '';
+      const repTag = it.repeat === 'year' ? '<span class="imp-tag">每年</span>' : '';
+      h += '<div class="imp-item" data-imp="' + esc(it.id) + '" role="button" tabindex="0">' +
+        '<div class="imp-main"><div class="imp-name">' + esc(it.name) + lunarTag + repTag + '</div>' +
+        '<div class="imp-meta">' + esc(it.date) + (it.note ? ' · ' + esc(it.note) : '') + '</div></div>' +
+        '<div class="imp-day' + (d !== null && d <= 1 ? ' urgent' : '') + '">' + esc(importantDayText(d)) + '</div>' +
+        '<button class="imp-del" data-impdel="' + esc(it.id) + '" aria-label="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></svg></button>' +
+        '</div>';
+    });
+    h += '</div>';
+  }
+  h += '</div>';
+  view.innerHTML = h;
+  $('#btnAddImp').onclick = () => openImportantModal(null);
+  $$('.imp-item').forEach(el => el.onclick = e => {
+    if (e.target.closest('[data-impdel]')) return;
+    const it = listImportant().find(x => x.id === el.dataset.imp);
+    if (it) openImportantModal(it);
+  });
+  $$('[data-impdel]').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    const id = b.dataset.impdel;
+    confirmModal('删除这个重要日期？', '删除后不可恢复。', '删除', () => { deleteImportant(id); renderImportant(); toast('已删除'); });
+  });
+  if (window.Fx) Fx.enhance(view);
+}
+
+function openImportantModal(item) {
+  const it = item || {};
+  const m = openModal(
+    '<h3>' + (it.id ? '编辑重要日期' : '添加重要日期') + '</h3>' +
+    '<label for="impName">名称</label><input type="text" id="impName" maxlength="40" value="' + esc(it.name || '') + '" placeholder="如：母亲生日">' +
+    '<label for="impDate">日期</label><input type="text" id="impDate" inputmode="numeric" value="' + esc(it.date || '') + '" placeholder="' + (it.lunar ? '农历：如 1965-05-20' : '公历：如 2026-12-31') + '">' +
+    '<label for="impNote">备注（可选）</label><input type="text" id="impNote" maxlength="80" value="' + esc(it.note || '') + '" placeholder="如：提前订蛋糕">' +
+    '<div class="imp-checks">' +
+    '<label class="imp-check"><input type="checkbox" id="impLunar"' + (it.lunar ? ' checked' : '') + '> 农历日期</label>' +
+    '<label class="imp-check"><input type="checkbox" id="impLeap"' + (it.leap ? ' checked' : '') + '> 闰月（仅农历）</label>' +
+    '<label class="imp-check"><input type="checkbox" id="impRepeat"' + (it.repeat === 'year' ? ' checked' : '') + '> 每年重复</label>' +
+    '</div>' +
+    '<p class="imp-hint">公历日期格式 2026-12-31；农历请填农历年月日（如 1965-05-20）。农历闰月或越界日期会被拒绝保存。</p>' +
+    '<div class="modal-foot"><button class="btn ghost" data-act="no">取消</button><button class="btn primary" data-act="yes">保存</button></div>'
+  );
+  $('[data-act=no]', m.root).onclick = m.close;
+  $('[data-act=yes]', m.root).onclick = () => {
+    const name = $('#impName', m.root).value.trim();
+    const date = $('#impDate', m.root).value.trim();
+    const note = $('#impNote', m.root).value.trim();
+    const lunar = $('#impLunar', m.root).checked;
+    const leap = lunar && $('#impLeap', m.root).checked;
+    const repeat = $('#impRepeat', m.root).checked ? 'year' : '';
+    if (!name) { toast('请填写名称'); return; }
+    if (!IMPORT_DATE_RE.test(date)) { toast(lunar ? '农历日期请按 1965-05-20 格式填写' : '公历日期请按 2026-12-31 格式填写'); return; }
+    if (lunar) {
+      const p = date.split('-').map(x => parseInt(x, 10));
+      const chk = lunarToSolar(p[0], p[1], p[2], leap) || lunarToSolar(p[0] + 1, p[1], p[2], leap);
+      if (!chk) { toast(leap ? '该年份没有这个闰月，请核对后再保存' : '农历日期不存在（该月可能只有 29 天），请核对后再保存'); return; }
+    } else if (isNaN(new Date(date + 'T00:00:00').getTime())) {
+      toast('公历日期无效，请核对后再保存'); return;
+    }
+    saveImportant({
+      id: it.id || iid(), name: name.slice(0, 40), date, note: note.slice(0, 80),
+      lunar, leap, repeat, updatedAt: Date.now()
+    });
+    m.close();
+    toast('已保存');
+    renderImportant();
+  };
+}
+
+/* ---------- 备份：桌面端全部本机数据（案例 + 重要日期 + 命盘资料） ---------- */
+function exportAllJSON() {
+  const base = JSON.parse(XD.exportJSON(listCases()));
+  base.important = listImportant();
+  const p = getProfile();
+  if (p) base.profile = p;
+  return JSON.stringify(base, null, 2);
 }
 
 /* ---------------- 视图：设置 ---------------- */
@@ -2488,10 +3012,13 @@ function renderSettings() {
   h += '<div class="set-row"><div class="set-main"><div class="set-t">月将设置</div></div>' + sel('yueJiang', ['中气定将', '节气定将']) + '</div>';
   h += '<div class="set-row"><div class="set-main"><div class="set-t">塔罗正逆位</div></div>' + sel('tarotReverse', ['随机正逆位', '仅正位']) + '</div></div>';
 
-  h += '<div class="set-sec"><h3>数据</h3><div class="sec-d">所有问事、问题卡与复盘只保存在此浏览器的 localStorage，不经过服务器。</div>' +
-    '<div class="set-row"><div class="set-main"><div class="set-t">导出全部记录</div><div class="set-d">JSON 格式，含问题卡、判断与复盘；随时可以带走</div></div>' +
+  h += '<div class="set-sec"><h3>数据</h3><div class="sec-d">案例、问题卡、复盘、重要日期与命盘资料保存在此浏览器的 localStorage，不经过服务器；使用 AI 问答（命盘问对、此刻问对、问这一课、合婚解读）时，盘面与提问会发送至云端模型。</div>' +
+    '<div class="set-row"><div class="set-main"><div class="set-t">导出全部记录</div><div class="set-d">JSON 格式，含问事、复盘、重要日期与命盘资料；随时可以带走</div></div>' +
     '<button class="btn ghost sm" id="btnExportAll2">导出</button></div>' +
-    '<div class="set-row"><div class="set-main"><div class="set-t">清空本机数据</div><div class="set-d">删除全部问事与复盘，并还原默认设置</div></div>' +
+    '<div class="set-row"><div class="set-main"><div class="set-t">导入 JSON 备份</div><div class="set-d">读取本工具导出的备份文件；只接受白名单字段，其他字段一律丢弃</div></div>' +
+    '<button class="btn ghost sm" id="btnImport">导入</button>' +
+    '<input type="file" id="importFile" accept="application/json,.json" hidden></div>' +
+    '<div class="set-row"><div class="set-main"><div class="set-t">清空本机数据</div><div class="set-d">删除全部问事、重要日期、命盘资料与偏好，并还原默认设置（云端登录状态保留）</div></div>' +
     '<button class="btn ghost sm" id="btnWipe">清空</button></div></div>';
 
   h += '<div class="set-sec"><h3>关于</h3>' +
@@ -2505,11 +3032,13 @@ function renderSettings() {
   $$('select[data-set]').forEach(sl => sl.onchange = () => {
     settings[sl.dataset.set] = sl.value; saveSettings();
     rt = null; // 排路口径变更，此刻课作废重算
+    // 案例页的盘面缓存同样是按旧口径算的，不清掉会让列表与统计显示过期数据
+    Object.keys(caseCache).forEach(k => { delete caseCache[k]; });
     if (location.hash === '#/home' || !location.hash) renderHome();
     toast('已保存，时课将按新口径重算');
   });
   $('#btnExportAll2').onclick = () => {
-    const blob = new Blob([XD.exportJSON(listCases())], { type: 'application/json' });
+    const blob = new Blob([exportAllJSON()], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = 'xuanjue-cases-' + new Date().toISOString().slice(0, 10) + '.json';
@@ -2517,10 +3046,170 @@ function renderSettings() {
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
     toast('已导出全部记录');
   };
-  $('#btnWipe').onclick = () => confirmModal('清空全部本机数据？', '问事、问题卡、复盘与偏好都会被删除，页面会刷新。', '全部清空', () => {
-    localStorage.removeItem(K_CASES); localStorage.removeItem(K_SET);
+  $('#btnWipe').onclick = () => confirmModal('清空全部本机数据？', '问事、问题卡、复盘、重要日期、命盘资料与偏好都会被删除，页面会刷新。', '全部清空', () => {
+    [K_CASES, K_SET, K_MING, K_MING_CHAT, K_IMPORTANT, K_HEHUN].forEach(k => localStorage.removeItem(k));
+    Object.keys(localStorage).filter(k => k === K_RT_CHAT || k.indexOf(K_RT_CHAT + '_') === 0).forEach(k => localStorage.removeItem(k));
     location.reload();
   });
+  const impBtn = $('#btnImport'), impFile = $('#importFile');
+  if (impBtn && impFile) {
+    impBtn.onclick = () => { impFile.value = ''; impFile.click(); };
+    impFile.onchange = () => { const f = impFile.files && impFile.files[0]; if (f) importBackupFile(f); };
+  }
+}
+
+/* ---------- 导入 JSON 备份 ----------
+   外部文件：只接受本工具导出的问事记录结构（{cases:[...]}），逐字段白名单取值，
+   不整包落盘；日期必须是 YYYY-MM-DD；__proto__/constructor/prototype 键直接删掉。
+   渲染端一律 esc()，这里只负责把结构收敛干净。 */
+const IMPORT_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const IMPORT_BAD_KEYS = ['__proto__', 'constructor', 'prototype'];
+const IMPORT_MAX_BYTES = 5 * 1024 * 1024;
+const IMPORT_MAX_CASES = 5000;
+function scrubKeys(o) {
+  if (!o || typeof o !== 'object') return o;
+  IMPORT_BAD_KEYS.forEach(k => { if (Object.prototype.hasOwnProperty.call(o, k)) delete o[k]; });
+  return o;
+}
+function sanitizeCase(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  scrubKeys(raw);
+  const createdAt = typeof raw.createdAt === 'string' ? raw.createdAt : '';
+  const d = new Date(createdAt);
+  if (!createdAt || isNaN(d.getTime())) return null;
+  const str = (v, max) => typeof v === 'string' ? v.slice(0, max) : '';
+  const id = str(raw.id, 64);
+  const card = XD.blankCard();
+  const rc = scrubKeys(raw.card && typeof raw.card === 'object' ? raw.card : {});
+  Object.keys(card).forEach(k => { card[k] = str(rc[k], 1000); });
+  const plan = XD.blankPlan();
+  const rp = scrubKeys(raw.plan && typeof raw.plan === 'object' ? raw.plan : {});
+  plan.judgment = str(rp.judgment, 4000);
+  plan.action = str(rp.action, 4000);
+  plan.signals = str(rp.signals, 4000);
+  const ra = str(rp.reviewAt, 10);
+  plan.reviewAt = IMPORT_DATE_RE.test(ra) && !isNaN(new Date(ra + 'T00:00:00').getTime()) ? ra : '';
+  const review = XD.blankReview();
+  const rr = scrubKeys(raw.review && typeof raw.review === 'object' ? raw.review : {});
+  review.happened = XD.OUTCOMES.indexOf(rr.happened) >= 0 ? rr.happened : '';
+  review.basis = RV_BASIS.indexOf(rr.basis) >= 0 ? rr.basis : '';
+  review.action = RV_ACTION.indexOf(rr.action) >= 0 ? rr.action : '';
+  review.note = str(rr.note, 4000);
+  const at = typeof rr.at === 'string' ? rr.at : '';
+  review.at = at && !isNaN(new Date(at).getTime()) ? at : null;
+  const desc = str(raw.desc, 4000);
+  return XD.migrate({
+    id: /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : uid(),
+    title: str(raw.title, 120) || desc.slice(0, 28),
+    desc: desc,
+    qType: QTYPES.indexOf(raw.qType) >= 0 ? raw.qType : '其他',
+    createdAt: d.toISOString(),
+    card: card, plan: plan, review: review,
+    reviewed: !!review.at, reviewNote: '', reviewAt: null
+  });
+}
+// 重要日期白名单（备份是外部输入：与移动端同策略，逐字段收敛 + 农历越界阻断）
+function sanitizeImportant(list) {
+  const out = [];
+  (Array.isArray(list) ? list : []).forEach(raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    scrubKeys(raw);
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 40) : '';
+    const date = typeof raw.date === 'string' ? raw.date.trim() : '';
+    if (!name || !IMPORT_DATE_RE.test(date)) return;
+    const lunar = !!raw.lunar;
+    const leap = lunar && !!raw.leap;
+    if (lunar) {
+      const p = date.split('-').map(x => parseInt(x, 10));
+      const ok = lunarToSolar(p[0], p[1], p[2], leap) || lunarToSolar(p[0] + 1, p[1], p[2], leap);
+      if (!ok) return;
+    } else if (isNaN(new Date(date + 'T00:00:00').getTime())) return;
+    out.push({
+      id: typeof raw.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.id) ? raw.id : iid(),
+      name, date,
+      note: typeof raw.note === 'string' ? raw.note.slice(0, 80) : '',
+      lunar, leap,
+      repeat: raw.repeat === 'year' ? 'year' : '',
+      updatedAt: Number(raw.updatedAt) || Date.now()
+    });
+  });
+  return out;
+}
+function sanitizeProfile(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  scrubKeys(raw);
+  const iso = typeof raw.iso === 'string' ? raw.iso : '';
+  if (!iso || isNaN(new Date(iso).getTime())) return null;
+  const gender = raw.gender === '女' ? '女' : (raw.gender === '男' ? '男' : '');
+  if (!gender) return null;
+  return {
+    gender, iso,
+    unknownHour: !!raw.unknownHour,
+    zhenTaiyang: !!raw.zhenTaiyang,
+    place: typeof raw.place === 'string' ? raw.place.slice(0, 40) : '',
+    longitude: typeof raw.longitude === 'number' && isFinite(raw.longitude) ? raw.longitude : null
+  };
+}
+function importCases(payload) {
+  const list = payload && Array.isArray(payload.cases) ? payload.cases : null;
+  if (!list) throw new Error('文件里没有 cases 数组，这不是玄决导出的问事备份。');
+  if (list.length > IMPORT_MAX_CASES) throw new Error('备份里的记录超过 ' + IMPORT_MAX_CASES + ' 条，请分批导入。');
+  const arr = listCases();
+  const byId = new Map(arr.map((c, i) => [c.id, i]));
+  let ok = 0, skip = 0;
+  list.forEach(raw => {
+    const c = sanitizeCase(raw);
+    if (!c) { skip++; return; }
+    const i = byId.get(c.id);
+    if (i == null) { arr.push(c); byId.set(c.id, arr.length - 1); } else arr[i] = c;
+    ok++;
+  });
+  if (ok && !LS.set(K_CASES, arr)) throw new Error('本机存储不可用（隐私模式或空间已满），导入的内容没有保存。');
+  // 重要日期与命盘资料：备份里带了就按白名单合并；没带不影响
+  let impOk = 0;
+  if (Array.isArray(payload.important)) {
+    const clean = sanitizeImportant(payload.important);
+    if (clean.length) {
+      const cur = listImportant();
+      const byImp = new Map(cur.map((x, i) => [x.id, i]));
+      clean.forEach(it => {
+        const i = byImp.get(it.id);
+        if (i == null) { cur.push(it); byImp.set(it.id, cur.length - 1); } else cur[i] = it;
+      });
+      if (!LS.set(K_IMPORTANT, cur)) throw new Error('本机存储不可用（隐私模式或空间已满），导入的内容没有保存。');
+      impOk = clean.length;
+    }
+  }
+  let profileOk = false;
+  if (payload.profile) {
+    const sp = sanitizeProfile(payload.profile);
+    if (sp) { LS.set(K_MING, sp); mingCache = null; profileOk = true; }
+  }
+  return { ok: ok, skip: skip, impOk: impOk, profileOk: profileOk };
+}
+function importError(msg) {
+  const m = openModal('<h3>导入失败</h3><p>' + esc(msg) + '</p>' +
+    '<div class="modal-foot"><button class="btn primary" data-act="yes">知道了</button></div>');
+  $('[data-act=yes]', m.root).onclick = m.close;
+}
+function importBackupFile(file) {
+  if (file.size > IMPORT_MAX_BYTES) { importError('文件超过 5MB，不是玄决导出的问事备份。'); return; }
+  const rd = new FileReader();
+  rd.onerror = () => importError('读取文件失败，请重新选择文件。');
+  rd.onload = () => {
+    let j = null;
+    try { j = JSON.parse(String(rd.result || '')); }
+    catch (e) { importError('这不是合法的 JSON 文件，无法导入。'); return; }
+    let res;
+    try { res = importCases(scrubKeys(j)); }
+    catch (e) { importError((e && e.message) || '导入失败：文件结构不符合玄决备份格式。'); return; }
+    if (!res.ok) { importError('文件里没有可导入的问事记录' + (res.skip ? '（' + res.skip + ' 条因格式不符被丢弃）' : '') + '。'); return; }
+    renderRecent();
+    renderSettings();
+    toast('已导入 ' + res.ok + ' 条记录' + (res.impOk ? '、' + res.impOk + ' 个重要日期' : '') +
+      (res.profileOk ? '、命盘资料' : '') + (res.skip ? '（丢弃 ' + res.skip + ' 条）' : ''));
+  };
+  rd.readAsText(file);
 }
 
 function renderNotFound() {
@@ -2540,7 +3229,7 @@ function renderRecent() {
   const el = $('#recentList');
   if (!cases.length) { el.innerHTML = '<div class="recent-empty">还没有记录<br>在问事页写下一个处境</div>'; return; }
   el.innerHTML = cases.map(c =>
-    '<div class="recent-item" data-case="' + esc(c.id) + '" title="' + esc(c.desc) + '">' + esc(c.title) + '</div>').join('');
+    '<div class="recent-item" data-case="' + esc(c.id) + '" title="' + esc(c.desc) + '" role="button" tabindex="0">' + esc(c.title) + '</div>').join('');
   $$('.recent-item', el).forEach(it => it.onclick = () => location.hash = '#/case/' + it.dataset.case);
 }
 function setNav(route) {
@@ -2549,7 +3238,7 @@ function setNav(route) {
     n.classList.toggle('active', on);
     if (on) n.setAttribute('aria-current', 'page'); else n.removeAttribute('aria-current');
   });
-  const titles = { home: '问事', ming: '命盘', hehun: '合婚', classics: '典籍', history: '复盘', settings: '设置', case: '问事' };
+  const titles = { home: '问事', ming: '命盘', hehun: '合婚', classics: '典籍', history: '复盘', important: '重要日期', settings: '设置', case: '问事' };
   $('#crumb').textContent = titles[route] || '问事';
 }
 function applyTheme() {
@@ -2560,22 +3249,75 @@ function applyTheme() {
 
 /* ---------------- 路由 ---------------- */
 function route() {
+  // 离开案例页前先落盘判断草稿（切页也会丢输入）
+  if (_flushPlan) { const f = _flushPlan; _flushPlan = null; f(); }
   closeBoard();
   closeRailOnNarrow();
   // 阅读台是内部滚动容器，换页要回到顶部，否则会停在上一页的滚动位置
   const rd = $('.reading');
   if (rd) rd.scrollTop = 0;
   const hash = location.hash || '#/home';
-  if (hash.startsWith('#/case/')) { setNav('case'); renderCase(hash.slice(7)); }
-  else if (hash === '#/ming') { setNav('ming'); renderMing(); }
-  else if (hash === '#/hehun') { setNav('hehun'); renderHehun(); }
-  else if (hash === '#/classics') { setNav('classics'); renderClassics(); }
-  else if (hash === '#/history') { setNav('history'); renderHistory(); }
-  else if (hash === '#/settings') { setNav('settings'); renderSettings(); }
-  else { location.hash = '#/home'; setNav('home'); renderHome(); }
+  // 页面渲染统一兜底：引擎抛错（历法库没加载全、日期越界、vendor 脚本缺失）时
+  // 之前会直接冒泡 —— view.innerHTML 从不赋值，用户看到的是整页空白且没有任何提示。
+  // 这里把异常收敛成一张「这一页暂时算不出来」的卡片，至少给出可读的原因与退路。
+  const guard = (label, fn) => {
+    try { fn(); }
+    catch (e) {
+      console.error('[xj] 页面渲染失败', label, e);
+      view.innerHTML = '<div class="empty"><div class="e-t">' + esc(label) + '暂时无法显示</div>' +
+        '<div class="e-d">排盘引擎返回了异常：' + esc((e && e.message) || '未知错误') + '</div>' +
+        '<div class="e-d">可先刷新页面；若反复出现，请在「设置」里导出数据后反馈。</div></div>';
+    }
+  };
+  if (hash.startsWith('#/case/')) { setNav('case'); guard('这一课', () => renderCase(hash.slice(7))); }
+  else if (hash === '#/ming') { setNav('ming'); guard('命盘', () => renderMing()); }
+  else if (hash === '#/hehun') { setNav('hehun'); guard('合婚', () => renderHehun()); }
+  else if (hash === '#/classics') { setNav('classics'); guard('典籍', () => renderClassics()); }
+  else if (hash === '#/history') { setNav('history'); guard('复盘', () => renderHistory()); }
+  else if (hash === '#/important') { setNav('important'); guard('重要日期', () => renderImportant()); }
+  else if (hash === '#/settings') { setNav('settings'); guard('设置', () => renderSettings()); }
+  else { location.hash = '#/home'; setNav('home'); guard('首页', () => renderHome()); }
 }
 
 /* ---------------- 时钟 ---------------- */
+// 跨时辰重绘前保存输入与滚动位置，重绘后恢复（否则正在写的提问、问题卡与滚动位置都被重置）
+function snapshotHome() {
+  const rd = $('.reading');
+  const snap = { scrollTop: rd ? rd.scrollTop : 0, ask: null, focusAsk: false, card: null, cardOpen: false, rt: null };
+  const ask = $('#askInput');
+  if (ask) { snap.ask = ask.value; snap.focusAsk = document.activeElement === ask; }
+  const qcard = $('#qcard');
+  if (qcard) {
+    snap.cardOpen = !qcard.hidden;
+    snap.card = {};
+    $$('[data-qc]', qcard).forEach(i => { snap.card[i.dataset.qc] = i.value; });
+  }
+  const rti = $('#rtInput');
+  if (rti) snap.rt = rti.value;
+  return snap;
+}
+function restoreHome(snap) {
+  if (!snap) return;
+  const rd = $('.reading');
+  if (rd) rd.scrollTop = snap.scrollTop;
+  const ask = $('#askInput');
+  if (ask && snap.ask) {
+    ask.value = snap.ask;
+    ask.dispatchEvent(new Event('input'));
+    if (snap.focusAsk) { ask.focus(); const n = ask.value.length; try { ask.setSelectionRange(n, n); } catch (e) {} }
+  }
+  const qcard = $('#qcard');
+  if (qcard && snap.card) {
+    $$('[data-qc]', qcard).forEach(i => { if (snap.card[i.dataset.qc] != null) i.value = snap.card[i.dataset.qc]; });
+    if (snap.cardOpen) {
+      qcard.hidden = false;
+      const tg = $('#cardToggle');
+      if (tg) { tg.setAttribute('aria-expanded', 'true'); tg.classList.add('on'); }
+    }
+  }
+  const rti = $('#rtInput');
+  if (rti && snap.rt) { rti.value = snap.rt; rti.dispatchEvent(new Event('input')); }
+}
 function tickClock() {
   const d = new Date();
   $('#clock').textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
@@ -2584,7 +3326,9 @@ let clockTimer = setInterval(() => {
   tickClock();
   // 跨时辰自动刷新此刻课（仅当停留在时课页）
   if (rt && rt.key !== rtKey(new Date()) && (location.hash === '#/home' || !location.hash)) {
+    const keep = snapshotHome();
     rt = null; renderHome();
+    restoreHome(keep);
   }
 }, 20000);
 
@@ -2593,7 +3337,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if ($('#modalRoot').classList.contains('show')) { $('#modalRoot').classList.remove('show'); $('#modalRoot').innerHTML = ''; }
     else if (app.classList.contains('board-open')) closeBoard();
-    else if (isNarrow()) app.classList.add('rail-hidden');
+    else if (isNarrow()) { app.classList.add('rail-hidden'); syncInert(); }
     return;
   }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
@@ -2601,6 +3345,14 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); goAsk(); return;
   }
   if (!typing && e.key === '/') { e.preventDefault(); goAsk(); }
+});
+// role="button" 的可点元素补键盘可达：Enter / Space 等同点击（嵌套按钮自己处理，不冒泡到这里）
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const t = e.target;
+  if (!t || !t.matches || !t.matches('[role="button"]')) return;
+  e.preventDefault();
+  t.click();
 });
 function goAsk() {
   if (location.hash !== '#/home' && location.hash !== '') location.hash = '#/home';
@@ -2623,17 +3375,19 @@ $('#themeBtn').onclick = () => {
 };
 /* 窄屏左导航是抽屉：开合只改当前会话，不写进桌面端的「收起侧栏」偏好 */
 function isNarrow() { return !!(window.matchMedia && window.matchMedia('(max-width:900px)').matches); }
-function closeRailOnNarrow() { if (isNarrow()) app.classList.add('rail-hidden'); }
+function closeRailOnNarrow() { if (isNarrow()) { app.classList.add('rail-hidden'); syncInert(); } }
 $('#railCollapse').onclick = () => {
   app.classList.add('rail-hidden');
+  syncInert();
   if (!isNarrow()) { settings.railHidden = true; saveSettings(); }
 };
 $('#railOpen').onclick = () => {
   app.classList.remove('rail-hidden');
+  syncInert();
   if (!isNarrow()) { settings.railHidden = false; saveSettings(); }
 };
 const railScrim = $('#railScrim');
-if (railScrim) railScrim.onclick = () => app.classList.add('rail-hidden');
+if (railScrim) railScrim.onclick = () => { app.classList.add('rail-hidden'); syncInert(); };
 // 跨过 900px 断点时重置左栏形态：变窄自动收起，变宽恢复常驻
 let _narrow = isNarrow();
 window.addEventListener('resize', () => {
@@ -2642,8 +3396,11 @@ window.addEventListener('resize', () => {
   _narrow = n;
   app.classList.toggle('rail-hidden', n);
   closeBoard();
+  syncInert();
 });
 window.addEventListener('hashchange', route);
+// 刷新/关页前把判断草稿落盘（blur 不一定来得及触发）
+window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); });
 
 /* ---------------- 玄学背景交互：磁针追鼠标 / 铜钱 3D 倾摆可拨 / 景深视差 ---------------- */
 function ambientFX() {
@@ -2763,6 +3520,7 @@ if (ambCompass) {
 if (motionOK) setTimeout(() => document.documentElement.classList.remove('boot'), 1500);
 applyTheme();
 if (settings.railHidden || isNarrow()) app.classList.add('rail-hidden');
+syncInert();
 renderRecent();
 tickClock();
 route();

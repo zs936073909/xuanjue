@@ -41,6 +41,8 @@ before(async () => {
   process.env.AI_PROXY_ENABLED = 'true';
   process.env.AI_DAILY_LIMIT = '10';
   process.env.AI_RATE_PER_MINUTE = '100';
+  // 模型池 Key 现在加密落库，没有主密钥后台存 Key 会 503
+  process.env.AI_KEY_MASTER = Buffer.alloc(32, 9).toString('base64');
 
   const { build } = await import('../index.js');
   app = await build();
@@ -147,6 +149,13 @@ test('账号管理：列表/搜索/详情/开测试账号', async () => {
   const q = await api('/v1/admin/users?query=' + created.body.token.slice(0, 6), { token: ADMIN_TOKEN });
   assert.equal(q.status, 200);
   assert.ok(q.body.users.some(u => u.id === created.body.user_id), '前缀搜索应命中新账号');
+
+  // 恢复口令也能搜到：明文列已移除，服务端按 SHA-256 哈希比对
+  const qr = await api('/v1/admin/users?query=' + encodeURIComponent(created.body.recovery), {
+    token: ADMIN_TOKEN
+  });
+  assert.equal(qr.status, 200);
+  assert.ok(qr.body.users.some(u => u.id === created.body.user_id), '恢复口令搜索应命中（哈希比对）');
 
   const detail = await api('/v1/admin/users/' + created.body.user_id, { token: ADMIN_TOKEN });
   assert.equal(detail.status, 200);
@@ -331,13 +340,44 @@ test('AI 池管理：厂商/模型/Key 增删改查，Key 默认掩码', async (
   assert.ok(keys.body.keys.every(x => x.key_plain === undefined), '默认列表不得含 Key 明文');
   assert.ok(!JSON.stringify(keys.body).includes('sk-modelscope-test-1234'));
 
-  // reveal=1 才给全文
-  const revealed = await api('/v1/admin/ai/keys?reveal=1', { token: ADMIN_TOKEN });
-  assert.equal(revealed.body.revealed, true);
-  assert.ok(revealed.body.keys.some(x => x.key_plain === 'sk-modelscope-test-1234'));
+  // 全文不再由列表接口下发：?reveal=1 也拿不到，必须走单把 Key 的 reveal（要二次口令）
+  const noReveal = await api('/v1/admin/ai/keys?reveal=1', { token: ADMIN_TOKEN });
+  assert.equal(noReveal.body.revealed, false);
+  assert.ok(
+    !JSON.stringify(noReveal.body).includes('sk-modelscope-test-1234'),
+    '列表接口不得再回 Key 全文'
+  );
+
+  const kid = k.body.key.id;
+  const wrongPwd = await api('/v1/admin/ai/keys/' + kid + '/reveal', {
+    method: 'POST',
+    token: ADMIN_TOKEN,
+    body: { password: 'not-the-admin-password' }
+  });
+  assert.equal(wrongPwd.status, 401, '口令不对不得回全文');
+
+  const revealed = await api('/v1/admin/ai/keys/' + kid + '/reveal', {
+    method: 'POST',
+    token: ADMIN_TOKEN,
+    body: { password: ADMIN_PASS }
+  });
+  assert.equal(revealed.status, 200, JSON.stringify(revealed.body));
+  assert.equal(revealed.body.key_plain, 'sk-modelscope-test-1234');
+
+  // 落库形态：密文三件套，明文列为空
+  const row = await pool.query(
+    'select key_plain, key_cipher, key_nonce, key_tag from ai_keys where id=$1',
+    [kid]
+  );
+  assert.equal(row.rows[0].key_plain, null, '明文列必须为空');
+  assert.equal(row.rows[0].key_nonce.length, 12);
+  assert.equal(row.rows[0].key_tag.length, 16);
+  assert.ok(
+    !row.rows[0].key_cipher.toString('latin1').includes('sk-modelscope-test-1234'),
+    '密文不得含 Key 明文片段'
+  );
 
   // 改 Key：停用 + 重置熔断计数
-  const kid = k.body.key.id;
   const upd = await api('/v1/admin/ai/keys/' + kid, {
     method: 'POST',
     token: ADMIN_TOKEN,

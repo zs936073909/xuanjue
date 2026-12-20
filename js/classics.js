@@ -1,44 +1,44 @@
-// classics.js — 玄决古籍知识库与前端 RAG 检索模块（v0.2）
+// classics.js — 玄决古籍知识库与前端 RAG 检索模块（v0.3）
 // 说明：
 //   1. 数据全部来自本地 JSON，不依赖外部 API。
-//   2. 优先使用同步 XMLHttpRequest 加载，保证浏览器主流程可用；无 XHR 时降级 fetch。
+//   2. 加载一律异步（异步 XHR → fetch → Node fs），不再用同步 XHR：
+//      索引 + 全量古籍 JSON 是 MB 级，同步拉取会把主线程卡死。
 //   3. 首次加载索引后，对已加载段落建立倒排索引（tags + scenario + board_features + text）。
-//   4. 所有加载失败均降级返回空数组/空对象，不影响主流程。
+//   4. 加载失败置哨兵（_indexFailed / _bookFailed[id] / _fullFailed[id]），不再无限重试。
+//   5. 同步 API（search / loadBook / searchInBook）读内存缓存；需要等数据的调用方用
+//      searchAsync / loadIndex 返回的 Promise。全量加载分批进行，批与批之间让出事件循环。
 (function(global){
   'use strict';
 
   const BASE = 'data/classics/';
+  const LOAD_BATCH = 3;         // 全量加载每批本数，批间让出事件循环
 
   // 内部状态
   let _index = null;            // 索引对象
+  let _indexPromise = null;     // 索引加载中的 Promise（同一时刻只发一次请求）
+  let _indexFailed = false;     // 索引加载失败哨兵
   const _books = {};            // bookId -> bookData
+  const _bookPromises = {};     // bookId -> 加载中的 Promise
+  const _bookFailed = {};       // bookId -> 加载失败哨兵
   const _loadedIds = new Set(); // 已加载的 bookId
   let _allLoaded = false;       // 是否已全量加载
+  let _allPromise = null;       // 全量加载中的 Promise
   const _inverted = {};         // token -> { passageId -> score }
   const _metaById = {};         // bookId -> meta
   const _metaByTitle = {};      // title -> meta
+  const _fullPromises = {};     // bookId -> 全文加载中的 Promise
+  const _fullFailed = {};       // bookId -> 全文加载失败哨兵
 
   // ---------- 环境工具 ----------
   function _env() {
     return (typeof window !== 'undefined' ? window : global) || {};
   }
 
-  // 同步加载文本（浏览器优先 XHR；Node 环境用 fs）
-  function _loadTextSync(url) {
+  // 同步读盘只留给既无 XHR 也无 fetch 的环境（Node 单测）；
+  // 浏览器里绝不走同步加载 —— 同步 XHR 会卡住主线程。
+  function _loadTextSyncNode(url) {
     const g = _env();
-    if (typeof g.XMLHttpRequest !== 'undefined') {
-      try {
-        const xhr = new g.XMLHttpRequest();
-        xhr.open('GET', url, false);
-        xhr.send(null);
-        if (xhr.status >= 200 && xhr.status < 300 || xhr.status === 0) {
-          return xhr.responseText;
-        }
-      } catch (e) {
-        // 降级
-      }
-    }
-    // Node 环境直接读文件（用于测试）
+    if (typeof g.XMLHttpRequest !== 'undefined' || typeof g.fetch === 'function') return null;
     if (typeof require !== 'undefined') {
       try {
         const fs = require('fs');
@@ -54,18 +54,28 @@
     return null;
   }
 
-  // 异步加载文本（fetch 降级）
-  async function _loadTextAsync(url) {
+  // 异步加载文本：异步 XHR → fetch → Node fs（均失败返回 null，由调用方置哨兵）
+  function _loadTextAsync(url) {
     const g = _env();
-    if (typeof g.fetch !== 'undefined') {
-      try {
-        const r = await g.fetch(url);
-        if (r.ok) return await r.text();
-      } catch (e) {
-        // 降级
-      }
+    if (typeof g.XMLHttpRequest !== 'undefined') {
+      return new Promise((res) => {
+        try {
+          const xhr = new g.XMLHttpRequest();
+          xhr.open('GET', url, true);
+          xhr.onload = () => {
+            res(((xhr.status >= 200 && xhr.status < 300) || xhr.status === 0) ? xhr.responseText : null);
+          };
+          xhr.onerror = () => res(null);
+          xhr.send(null);
+        } catch (e) { res(null); }
+      });
     }
-    return null;
+    if (typeof g.fetch === 'function') {
+      return g.fetch(url)
+        .then((r) => (r && r.ok ? r.text() : null))
+        .catch(() => null);
+    }
+    return Promise.resolve(_loadTextSyncNode(url));
   }
 
   // ---------- 索引与元数据 ----------
@@ -134,39 +144,72 @@
     return list;
   }
 
-  function _loadAllBooksSync() {
-    if (_allLoaded) return;
-    if (!_index || !_index.books) return;
-    _index.books.forEach(b => loadBook(b.id));
+  // Node 单测环境：同步把全部古籍读进内存（无 XHR/fetch 时才生效）
+  function _loadAllBooksSyncNode() {
+    const idx = loadIndex();
+    if (!idx || typeof idx.then === 'function' || !idx.books) return false;
+    idx.books.forEach((b) => { loadBook(b.id); });
     _allLoaded = true;
+    return true;
+  }
+
+  // 全量加载（异步分批）：每批 LOAD_BATCH 本，批与批之间让出事件循环，
+  // 避免一次性 parse 7MB JSON 造成长时间卡顿。单本失败由 _bookFailed 哨兵兜住，不重试。
+  function loadAllBooks() {
+    if (_allLoaded) return Promise.resolve(true);
+    if (_allPromise) return _allPromise;
+    _allPromise = Promise.resolve(loadIndex()).then((idx) => {
+      if (!idx || !Array.isArray(idx.books)) return false;
+      const books = idx.books;
+      let i = 0;
+      const next = () => {
+        if (i >= books.length) { _allLoaded = true; return true; }
+        const slice = books.slice(i, i + LOAD_BATCH);
+        i += LOAD_BATCH;
+        return Promise.all(slice.map((b) => Promise.resolve(loadBook(b.id)))).then(() => {
+          return new Promise((res) => setTimeout(res, 0)).then(next);
+        });
+      };
+      return next();
+    }).catch(() => false);
+    return _allPromise;
   }
 
   // ---------- 公共 API ----------
 
   /**
    * 加载古籍索引 index.json
-   * 浏览器环境下优先同步 XHR，立即返回索引对象；
-   * 若只能使用 fetch，则返回 Promise。
+   * 已加载 → 返回索引对象；加载中 → 返回同一个 Promise；
+   * 加载失败过 → 返回 null（哨兵，不再重试）。
    */
   function loadIndex() {
     if (_index) return _index;
-    const text = _loadTextSync(BASE + 'index.json');
+    if (_indexFailed) return null;
+    const text = _loadTextSyncNode(BASE + 'index.json');
     if (text) {
       try {
         _index = JSON.parse(text);
         _buildMetaMap();
         return _index;
       } catch (e) {
+        _indexFailed = true;
         return null;
       }
     }
-    // 异步降级
-    return _loadTextAsync(BASE + 'index.json').then(t => {
-      if (!t) return null;
-      _index = JSON.parse(t);
-      _buildMetaMap();
-      return _index;
-    }).catch(() => null);
+    if (!_indexPromise) {
+      _indexPromise = _loadTextAsync(BASE + 'index.json').then((t) => {
+        if (!t) { _indexFailed = true; return null; }
+        try {
+          _index = JSON.parse(t);
+          _buildMetaMap();
+          return _index;
+        } catch (e) {
+          _indexFailed = true;
+          return null;
+        }
+      });
+    }
+    return _indexPromise;
   }
 
   /**
@@ -176,10 +219,11 @@
    */
   function loadBook(bookId) {
     if (_books[bookId]) return _books[bookId];
+    if (_bookFailed[bookId]) return null;
     const meta = _metaById[bookId];
     if (!meta) return null;
     const url = BASE + meta.shushu + '/' + bookId + '.json';
-    const text = _loadTextSync(url);
+    const text = _loadTextSyncNode(url);
     if (text) {
       try {
         const data = JSON.parse(text);
@@ -188,18 +232,26 @@
         _addBookToIndex(data);
         return data;
       } catch (e) {
+        _bookFailed[bookId] = true;
         return null;
       }
     }
-    // 异步降级
-    return _loadTextAsync(url).then(t => {
-      if (!t) return null;
-      const data = JSON.parse(t);
-      _books[bookId] = data;
-      _loadedIds.add(bookId);
-      _addBookToIndex(data);
-      return data;
-    }).catch(() => null);
+    if (!_bookPromises[bookId]) {
+      _bookPromises[bookId] = _loadTextAsync(url).then((t) => {
+        if (!t) { _bookFailed[bookId] = true; return null; }
+        try {
+          const data = JSON.parse(t);
+          _books[bookId] = data;
+          _loadedIds.add(bookId);
+          _addBookToIndex(data);
+          return data;
+        } catch (e) {
+          _bookFailed[bookId] = true;
+          return null;
+        }
+      });
+    }
+    return _bookPromises[bookId];
   }
 
   /**
@@ -217,11 +269,13 @@
     if (!_index) loadIndex();
     if (!_index) return [];
 
-    // 若使用 query 检索或按盘面特征检索，先全量加载并建索引
+    // 若使用 query 检索或按盘面特征检索，需要全量加载并建索引。
+    // 浏览器里不能同步拉 7MB JSON：这里只发起异步分批加载并返回空，
+    // 需要结果的调用方请用 searchAsync（await 后再取结果）。
     const hasQuery = !!(opts.query && String(opts.query).trim());
     const hasBoardFeatures = !!(opts.board_features && (Array.isArray(opts.board_features) ? opts.board_features.length : true));
     if ((hasQuery || hasBoardFeatures) && !_allLoaded) {
-      _loadAllBooksSync();
+      if (!_loadAllBooksSyncNode()) { loadAllBooks(); return []; }
     }
 
     let pool = _allPassages();
@@ -284,6 +338,20 @@
 
     const limit = Number(opts.limit) || 20;
     return pool.slice(0, limit);
+  }
+
+  /**
+   * 检索古籍段落（异步版）：先等索引（必要时等全量古籍分批加载完）再检索。
+   * 浏览器里 query / board_features 检索必须走这里 —— 同步版在数据未就绪时只返回空数组。
+   * @param {Object} opts 同 search
+   * @returns {Promise<Array>} passages
+   */
+  function searchAsync(opts) {
+    opts = opts || {};
+    const hasQuery = !!(opts.query && String(opts.query).trim());
+    const hasBoardFeatures = !!(opts.board_features && (Array.isArray(opts.board_features) ? opts.board_features.length : true));
+    const ready = hasQuery || hasBoardFeatures ? loadAllBooks() : Promise.resolve(loadIndex());
+    return Promise.resolve(ready).then(() => search(opts)).catch(() => []);
   }
 
   /**
@@ -371,21 +439,27 @@
    */
   function loadFullText(bookId) {
     if (_fullTexts[bookId]) return _fullTexts[bookId];
+    if (_fullFailed[bookId]) return null;
     const url = BASE + 'fulltext/' + bookId + '.json';
-    const text = _loadTextSync(url);
+    const text = _loadTextSyncNode(url);
     if (text) {
       try {
         const data = JSON.parse(text);
         _fullTexts[bookId] = data;
         return data;
-      } catch (e) { return null; }
+      } catch (e) { _fullFailed[bookId] = true; return null; }
     }
-    return _loadTextAsync(url).then(t => {
-      if (!t) return null;
-      const data = JSON.parse(t);
-      _fullTexts[bookId] = data;
-      return data;
-    }).catch(() => null);
+    if (!_fullPromises[bookId]) {
+      _fullPromises[bookId] = _loadTextAsync(url).then((t) => {
+        if (!t) { _fullFailed[bookId] = true; return null; }
+        try {
+          const data = JSON.parse(t);
+          _fullTexts[bookId] = data;
+          return data;
+        } catch (e) { _fullFailed[bookId] = true; return null; }
+      });
+    }
+    return _fullPromises[bookId];
   }
 
   /**
@@ -448,9 +522,18 @@
    */
   function reset() {
     _index = null;
+    _indexPromise = null;
+    _indexFailed = false;
+    _allPromise = null;
     Object.keys(_books).forEach(k => delete _books[k]);
+    Object.keys(_bookPromises).forEach(k => delete _bookPromises[k]);
+    Object.keys(_bookFailed).forEach(k => delete _bookFailed[k]);
+    Object.keys(_fullPromises).forEach(k => delete _fullPromises[k]);
+    Object.keys(_fullFailed).forEach(k => delete _fullFailed[k]);
+    Object.keys(_fullTexts).forEach(k => delete _fullTexts[k]);
     _loadedIds.clear();
     _allLoaded = false;
+    _vectorReason = '';
     Object.keys(_inverted).forEach(k => delete _inverted[k]);
     Object.keys(_metaById).forEach(k => delete _metaById[k]);
     Object.keys(_metaByTitle).forEach(k => delete _metaByTitle[k]);
@@ -458,19 +541,28 @@
 
   /**
    * 语义检索（向量知识库，走服务端 /v1/kb/search）。
-   * 未登录、离线、服务端未配置嵌入 Key 或索引缺失时返回 null，调用方回退到本地关键词检索。
+   * 未登录、离线、服务端未配置嵌入 Key 或索引缺失时返回 null，调用方回退到本地关键词检索；
+   * 不可用的原因记在 vectorUnavailableReason() 里，供界面明示（不静默降级）。
    * @param {string} query 自然语言查询
    * @param {{k?:number}} [opts]
    * @returns {Promise<Array|null>}
    */
+  let _vectorReason = '';
+  function vectorUnavailableReason() { return _vectorReason; }
   async function searchVector(query, opts) {
     const q = String(query || '').trim();
     if (!q) return null;
     const k = (opts && opts.k) || 5;
     const g = _env();
+    _vectorReason = '';
     try {
       let data = null;
       if (g.Cloud && typeof g.Cloud.req === 'function') {
+        // 未登录直接不发请求：/v1/kb/search 已要求登录，白打一次必然 401，
+        // 还会在控制台留下一条资源错误。
+        let loggedIn = true;
+        try { loggedIn = typeof g.Cloud.isLoggedIn !== 'function' || g.Cloud.isLoggedIn(); } catch (e) { loggedIn = false; }
+        if (!loggedIn) { _vectorReason = 'logged_out'; return null; }
         data = await g.Cloud.req('/v1/kb/search', { method: 'POST', body: { query: q, k } });
       } else if (typeof g.fetch === 'function') {
         const r = await g.fetch('/v1/kb/search', {
@@ -478,12 +570,13 @@
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ query: q, k })
         });
-        if (!r.ok) return null;
+        if (!r.ok) { _vectorReason = 'http_' + r.status; return null; }
         data = await r.json();
       } else {
+        _vectorReason = 'no_transport';
         return null;
       }
-      if (!data || !data.ok || !Array.isArray(data.results) || !data.results.length) return null;
+      if (!data || !data.ok || !Array.isArray(data.results) || !data.results.length) { _vectorReason = 'empty'; return null; }
       return data.results.map((x) => ({
         id: x.id,
         book: x.book || '',
@@ -496,6 +589,9 @@
         score: x.score
       })).filter((p) => p.text);
     } catch (e) {
+      // 未登录/401 之外的服务端或网络错误：记录原因后回退本地检索，绝不向外抛
+      _vectorReason = (e && e.status === 401) ? 'logged_out'
+        : ((e && e.body && e.body.error) || (e && e.message) || 'error');
       return null;
     }
   }
@@ -504,10 +600,13 @@
     loadIndex,
     loadBook,
     loadFullText,
+    loadAllBooks,
     getBookList,
     getBooksByShushu,
     search,
+    searchAsync,
     searchVector,
+    vectorUnavailableReason,
     searchInBook,
     extractBoardFeatures,
     formatCitation,

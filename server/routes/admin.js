@@ -10,17 +10,15 @@
 //   - AI 池：厂商/模型/Key 的增删改查，Key 掩码默认、单独操作才显全文；路由日志；一键试跑
 import { q } from '../lib/db.js';
 import {
-  hashPassword,
   verifyPassword,
   assertAdminUsername,
-  assertAdminPassword,
   signAdminToken,
   requireAdmin,
   throttleAdminLogin,
   clearAdminLogin
 } from '../lib/adminauth.js';
 import { signAccessToken, signRefreshToken, hashToken } from '../lib/auth.js';
-import { keyHint } from '../lib/aikey.js';
+import { keyHint, encryptKey, decryptKeyRow, aiKeyMasterReady } from '../lib/aikey.js';
 import { buildCandidates, maxAttempts, markKeyResult, logRouting, classifyUpstream } from '../lib/airouter.js';
 import {
   assertProvider,
@@ -28,8 +26,10 @@ import {
   assertBaseUrl,
   assertModel,
   assertApiKey,
-  assertTier
+  assertTier,
+  assertUuid
 } from '../lib/validate.js';
+import { tooManyGlobal } from '../lib/ratelimit.js';
 import crypto from 'node:crypto';
 
 const TOKEN_RE = /^[A-Za-z0-9._-]{16,64}$/;
@@ -76,10 +76,17 @@ export async function registerAdmin(app) {
   app.post('/auth/login', async (req, reply) => {
     const username = assertAdminUsername(req.body?.username);
     const password = String(req.body?.password || '');
+    // 登录路径不校验口令强度（存量口令可能很弱，校验只会把「能登的人」挡在门外），
+    // 但必须限长：scrypt 是内存硬函数，喂它一个 1MB 的字符串就是一次免费的自助 DoS。
+    if (password.length > 200) {
+      return reply.code(400).send({ error: 'password_too_long' });
+    }
 
     // IP + 账号双维度限速，防爆破
     const key = 'admin:' + req.ip + ':' + username;
-    if (!throttleAdminLogin(key)) {
+    // req.ip 在 trustProxy 下可被 X-Forwarded-For 伪造，轮换请求头就能绕过按 IP 的桶。
+    // 后台口令是全站最高权限（可读全部明文、可代登任意账号），必须再叠一层与 IP 无关的全局桶。
+    if (!throttleAdminLogin(key) || tooManyGlobal('admin-login')) {
       return reply.code(429).send({ error: 'too_many_attempts' });
     }
 
@@ -180,11 +187,13 @@ export async function registerAdmin(app) {
     const query = String(req.query.query || '').trim().slice(0, 64);
 
     // 查询条件：令牌前缀模糊 / 用户 id 精确 / 恢复口令精确（客服报单号用）
+    // 恢复口令只能按哈希比对：明文列 recovery_code 已于 2026-12 移除（拖库即接管全部账号），
+    // 客服拿到用户报的口令后由服务端算 SHA-256 再比，库里永远不出现明文。
     const whereParams = [];
     let where = '';
     if (query) {
-      whereParams.push('%' + query + '%', query);
-      where = 'where u.token_prefix like $1 or u.id::text = $2 or u.recovery_code = $2';
+      whereParams.push('%' + query + '%', query, hashToken(query));
+      where = 'where u.token_prefix like $1 or u.id::text = $2 or u.recovery_hash = $3';
     }
     const params = [...whereParams, pageSize, (page - 1) * pageSize];
     const li = whereParams.length + 1; // limit 占位符下标
@@ -240,9 +249,9 @@ export async function registerAdmin(app) {
     const recovery = crypto.randomBytes(9).toString('base64url');
     const userId = (
       await q(
-        `insert into users (token_hash, token_prefix, recovery_code, recovery_hash)
-         values ($1,$2,$3,$4) returning id`,
-        [hashToken(token), token.slice(0, 6), recovery, hashToken(recovery)]
+        `insert into users (token_hash, token_prefix, recovery_hash)
+         values ($1,$2,$3) returning id`,
+        [hashToken(token), token.slice(0, 6), hashToken(recovery)]
       )
     ).rows[0].id;
     await adminAudit(req.adminId, 'admin_create_user', req, userId);
@@ -381,7 +390,8 @@ export async function registerAdmin(app) {
   });
 
   app.delete('/ai/providers/:id', { preHandler: requireAdmin }, async (req, reply) => {
-    await q('delete from ai_providers where id=$1', [req.params.id]); // 级联删模型与 Key
+    const id = assertUuid(req.params.id, 'provider_id');
+    await q('delete from ai_providers where id=$1', [id]); // 级联删模型与 Key
     await adminAudit(req.adminId, 'admin_delete_provider', req);
     return reply.send({ ok: true });
   });
@@ -417,33 +427,61 @@ export async function registerAdmin(app) {
   });
 
   app.delete('/ai/models/:id', { preHandler: requireAdmin }, async (req, reply) => {
-    await q('delete from ai_models where id=$1', [req.params.id]);
+    await q('delete from ai_models where id=$1', [assertUuid(req.params.id, 'model_id')]);
     await adminAudit(req.adminId, 'admin_delete_model', req);
     return reply.send({ ok: true });
   });
 
-  // Key 列表默认掩码；?reveal=1 才回全文（审计留痕）
+  // Key 列表只回掩码尾号。全文要走 POST /ai/keys/:id/reveal（二次口令 + 审计 + no-store）——
+  // 「列表接口加个 ?reveal=1 就把全池 Key 明文吐给浏览器」这种设计，一次 XSS 或一次
+  // 后台会话被借用就是全站 Key 泄露。
   app.get('/ai/keys', { preHandler: requireAdmin }, async (req, reply) => {
-    const reveal = String(req.query.reveal || '') === '1';
     const r = await q(`
       select k.*, p.slug as provider_slug
       from ai_keys k join ai_providers p on p.id=k.provider_id
       order by k.created_at`);
-    const keys = r.rows.map(k => ({
-      id: k.id,
-      provider_id: k.provider_id,
-      provider_slug: k.provider_slug,
-      label: k.label,
-      status: k.status,
-      fails: k.fails,
-      hint: keyHint(k.key_plain),
-      key_plain: reveal ? k.key_plain : undefined,
-      last_ok_at: k.last_ok_at,
-      last_fail_at: k.last_fail_at,
-      created_at: k.created_at
-    }));
-    if (reveal) await adminAudit(req.adminId, 'admin_reveal_keys', req);
-    return reply.send({ keys, revealed: reveal });
+    const keys = r.rows.map(k => {
+      const plain = decryptKeyRow(k);
+      return {
+        id: k.id,
+        provider_id: k.provider_id,
+        provider_slug: k.provider_slug,
+        label: k.label,
+        status: k.status,
+        fails: k.fails,
+        hint: plain ? keyHint(plain) : '（无法解密：AI_KEY_MASTER 与入库时不一致）',
+        encrypted: Boolean(k.key_cipher),
+        last_ok_at: k.last_ok_at,
+        last_fail_at: k.last_fail_at,
+        created_at: k.created_at
+      };
+    });
+    return reply.send({ keys, revealed: false });
+  });
+
+  // 单把 Key 的全文：必须再输一次管理员口令（防「会话被借用就顺手导出全部 Key」），
+  // 响应显式 no-store（防落进浏览器磁盘缓存/中间代理缓存），并写审计。
+  app.post('/ai/keys/:id/reveal', { preHandler: requireAdmin }, async (req, reply) => {
+    const id = assertUuid(req.params.id, 'key_id');
+    const password = String(req.body?.password || '');
+    if (!password || password.length > 200) {
+      return reply.code(400).send({ error: 'password_required' });
+    }
+    const a = await q('select id, pwd_hash, pwd_salt from admins where id=$1', [req.adminId]);
+    if (!a.rowCount) return reply.code(401).send({ error: 'invalid_token' });
+    const ok = await verifyPassword(password, a.rows[0].pwd_hash, a.rows[0].pwd_salt);
+    if (!ok) {
+      await adminAudit(req.adminId, 'admin_reveal_key_denied', req);
+      return reply.code(401).send({ error: 'bad_credentials' });
+    }
+    const r = await q('select id, key_cipher, key_nonce, key_tag, key_plain from ai_keys where id=$1', [id]);
+    if (!r.rowCount) return reply.code(404).send({ error: 'key_not_found' });
+    const plain = decryptKeyRow(r.rows[0]);
+    if (!plain) return reply.code(409).send({ error: 'key_undecryptable' });
+    await adminAudit(req.adminId, 'admin_reveal_key', req);
+    return reply
+      .header('cache-control', 'no-store')
+      .send({ id, key_plain: plain });
   });
 
   app.post('/ai/keys', { preHandler: requireAdmin }, async (req, reply) => {
@@ -451,35 +489,72 @@ export async function registerAdmin(app) {
     if (!providerId) return reply.code(400).send({ error: 'provider_id_required' });
     const keyPlain = assertApiKey(req.body?.api_key);
     const label = String(req.body?.label || '').trim().slice(0, 60);
+    // 主密钥没配就拒绝落库：明文存 Key 是这次要根除的问题，不能因为配置缺失又退回老路。
+    if (!aiKeyMasterReady()) {
+      return reply.code(503).send({
+        error: 'ai_key_master_missing',
+        message: '未配置 AI_KEY_MASTER（写一段足够长的随机口令即可），无法加密保存 Key。请在环境变量里补上后重试。'
+      });
+    }
+    const { cipher, nonce, tag } = encryptKey(keyPlain);
     const r = await q(
-      `insert into ai_keys (provider_id, label, key_plain) values ($1,$2,$3) returning *`,
-      [providerId, label, keyPlain]
+      `insert into ai_keys (provider_id, label, key_cipher, key_nonce, key_tag)
+       values ($1,$2,$3,$4,$5) returning id, provider_id, label, status, fails, created_at`,
+      [providerId, label, cipher, nonce, tag]
     );
     await adminAudit(req.adminId, 'admin_add_key', req);
-    return reply.send({ key: { ...r.rows[0], key_plain: undefined, hint: keyHint(keyPlain) } });
+    return reply.send({ key: { ...r.rows[0], hint: keyHint(keyPlain) } });
   });
 
   // 改 Key：换 Key 值 / 启停 / 重置熔断计数（全部可选）
   app.post('/ai/keys/:id', { preHandler: requireAdmin }, async (req, reply) => {
-    const cur = await q('select * from ai_keys where id=$1', [req.params.id]);
+    const id = assertUuid(req.params.id, 'key_id');
+    const cur = await q('select * from ai_keys where id=$1', [id]);
     if (!cur.rowCount) return reply.code(404).send({ error: 'key_not_found' });
     const row = cur.rows[0];
-    const keyPlain = req.body?.api_key ? assertApiKey(req.body.api_key) : row.key_plain;
     const status = ['active', 'disabled', 'suspect'].includes(req.body?.status) ? req.body.status : row.status;
     const label = req.body?.label !== undefined ? String(req.body.label).trim().slice(0, 60) : row.label;
     const resetFails = req.body?.reset_fails === true;
+
+    let cipher = row.key_cipher;
+    let nonce = row.key_nonce;
+    let tag = row.key_tag;
+    // 迁移期兼容列：还没被加密的旧行（主密钥当时没配）必须原样留着，
+    // 否则「只改状态」会把一把好 Key 变成既无密文也无明文的死行。
+    let plainColumn = row.key_plain;
+    let hint = null;
+    if (req.body?.api_key) {
+      const keyPlain = assertApiKey(req.body.api_key);
+      if (!aiKeyMasterReady()) {
+        return reply.code(503).send({ error: 'ai_key_master_missing' });
+      }
+      ({ cipher, nonce, tag } = encryptKey(keyPlain));
+      plainColumn = null;
+      hint = keyHint(keyPlain);
+    } else {
+      const plain = decryptKeyRow(row);
+      hint = plain ? keyHint(plain) : '（无法解密）';
+      // 顺手把仍以明文存放的旧行加密掉（主密钥可用时），不必等下一次重启迁移
+      if (!cipher && plain && aiKeyMasterReady()) {
+        ({ cipher, nonce, tag } = encryptKey(plain));
+        plainColumn = null;
+      }
+    }
+
     const r = await q(
-      `update ai_keys set key_plain=$1, status=$2, label=$3,
-         fails = case when $4 then 0 else fails end
-       where id=$5 returning *`,
-      [keyPlain, status, label, resetFails, req.params.id]
+      `update ai_keys set key_cipher=$1, key_nonce=$2, key_tag=$3, key_plain=$4, status=$5, label=$6,
+         fails = case when $7 then 0 else fails end
+       where id=$8
+       returning id, provider_id, label, status, fails, last_ok_at, last_fail_at, created_at`,
+      [cipher, nonce, tag, plainColumn, status, label, resetFails, id]
     );
     await adminAudit(req.adminId, 'admin_update_key', req);
-    return reply.send({ key: { ...r.rows[0], key_plain: undefined, hint: keyHint(keyPlain) } });
+    return reply.send({ key: { ...r.rows[0], hint } });
   });
 
   app.delete('/ai/keys/:id', { preHandler: requireAdmin }, async (req, reply) => {
-    await q('delete from ai_keys where id=$1', [req.params.id]);
+    const id = assertUuid(req.params.id, 'key_id');
+    await q('delete from ai_keys where id=$1', [id]);
     await adminAudit(req.adminId, 'admin_delete_key', req);
     return reply.send({ ok: true });
   });
@@ -597,14 +672,21 @@ export async function registerAdmin(app) {
       if (!pr.rowCount) return reply.code(404).send({ error: 'provider_not_found' });
       const p = pr.rows[0];
       const kr = await q(
-        `select key_plain from ai_keys where provider_id=$1 and status='active' order by created_at limit 1`,
+        `select key_cipher, key_nonce, key_tag, key_plain from ai_keys
+         where provider_id=$1 and status='active' order by created_at limit 1`,
         [p.id]
       );
       if (!kr.rowCount) return reply.code(409).send({ error: 'no_key', message: '该厂商还没贴 Key' });
       baseUrl = String(p.base_url).replace(/\/+$/, '');
       protocol = p.protocol;
       providerSlug = p.slug;
-      apiKey = kr.rows[0].key_plain;
+      apiKey = decryptKeyRow(kr.rows[0]) || '';
+      if (!apiKey) {
+        return reply.code(409).send({
+          error: 'key_undecryptable',
+          message: '该厂商的 Key 解不开（AI_KEY_MASTER 与入库时不一致）'
+        });
+      }
     }
 
     if (!baseUrl) return reply.code(400).send({ error: 'base_url_required' });
@@ -658,6 +740,10 @@ export async function registerAdmin(app) {
 // ---------- 小工具 ----------
 
 async function loadUser(id) {
+  // 非 UUID 直接当「查不到」：避免把非法路径参数丢给 Postgres 抛 22023 → 500
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(id || ''))) {
+    return null;
+  }
   const r = await q(
     `select id, token_prefix, created_at, last_seen_at, suspended, suspended_reason,
             ai_daily_limit, ai_rate_per_min
@@ -723,10 +809,18 @@ function redactUpstreamError(text, apiKey) {
     .trim();
 }
 
-// 管理员审计：与用户审计同一张表，user_id 记「动作作用对象」，动作名带 admin_ 前缀可区分
+// 管理员审计：与用户审计同一张表，但走 admin_id / target_id 两列。
+// 早期版本把「管理员 id 或目标用户 id」混塞进 user_id —— 而 admins.id 不在 users 表里，
+// 外键直接报错、整条 insert 被 .catch 静默吞掉，后台其实一条审计都没留下。
 async function adminAudit(adminId, action, req, targetUserId = null) {
   q(
-    `insert into audit_log (user_id, action, ip, ua) values ($1,$2,$3,$4)`,
-    [targetUserId || adminId, action, req.ip, String(req.headers['user-agent'] || '').slice(0, 200)]
+    `insert into audit_log (admin_id, target_id, action, ip, ua) values ($1,$2,$3,$4,$5)`,
+    [
+      adminId || null,
+      targetUserId || null,
+      action,
+      req.ip,
+      String(req.headers['user-agent'] || '').slice(0, 200)
+    ]
   ).catch(() => {});
 }

@@ -24,6 +24,8 @@
   const KEY_CONFIG = 'xuanjue_cloud_config';  // 服务器地址
   const KEY_DIRTY = 'xuanjue_cloud_dirty';    // 本机有改动的时刻
   const KEY_DEVICE = 'xuanjue_cloud_device';  // 本机设备名，生成后固定不变
+  const KEY_TOKEN = 'xuanjue_cloud_token';    // 找回后服务端换发的新同步令牌（必须落盘：旧令牌已失效）
+  const KEY_CHAT_TOMB = 'xuanjue_cloud_chat_tomb'; // 已删除对话的墓碑：{ threadId: 删除时刻 }
 
   // ---------- 存储（localStorage，缺省降级内存，与 store.js 同策略） ----------
   const _mem = new Map();
@@ -55,11 +57,13 @@
     server: '',       // 后端地址，空 = 未配置
     userId: null,
     prefix: '',       // 令牌前 6 位，找回时要填
+    token: '',        // 找回时服务端换发的新同步令牌（仅找回流程写入）
     deviceName: 'web',
     access: null,     // 15 分钟有效
     refresh: null,     // 30 天有效，用于换发 access
     status: 'idle',   // idle | busy | ready
     lastSyncAt: 0,
+    lastError: '',    // 最近一次同步失败的可读原因（成功时清空）
     revs: {},         // kind -> 本机已知的服务端 rev，PUT 时作 base_rev
     recoverNote: ''   // 找回后的附加说明
   };
@@ -129,7 +133,7 @@
       // server 为空串是合法值（同源部署），必须显式存 ''，不能靠默认值补
       server: state.server || '', userId: state.userId, prefix: state.prefix,
       access: state.access, refresh: state.refresh, deviceName: state.deviceName,
-      revs: state.revs, at: Date.now()
+      revs: state.revs, lastError: state.lastError || '', at: Date.now()
     });
   }
 
@@ -144,6 +148,8 @@
     state.access = s.access || null;
     state.deviceName = s.deviceName || state.deviceName;
     state.revs = s.revs && typeof s.revs === 'object' ? s.revs : {};
+    state.lastError = typeof s.lastError === 'string' ? s.lastError : '';
+    state.token = String(lsGet(KEY_TOKEN) || '');
     // 用 refresh 换一枚新 access（旧的很可能已过期），失败说明会话彻底失效
     try {
       await refresh();
@@ -159,6 +165,7 @@
     state.userId = null;
     state.prefix = '';
     state.revs = {};
+    state.lastError = '';
     lsDel(KEY_SESSION);
   }
 
@@ -295,6 +302,9 @@
   }
 
   // 找回：令牌前 6 位 + 恢复口令 → 换发新令牌。明文架构下云端数据立刻可用。
+  // 【令牌轮换】服务端找回成功后会改写 token_hash / token_prefix：旧同步令牌立即失效，
+  // 响应里带回新的 token。必须落盘覆盖旧值，否则用户手上抄的还是失效的旧令牌，
+  // 其他设备永远登录不上；prefix 也要换成新令牌的，否则下次找回会填错。
   async function recover(prefix, recovery) {
     const e2 = checkRecovery(recovery); if (e2) throw new Error(e2);
     state.status = 'busy';
@@ -307,12 +317,17 @@
           deviceName: state.deviceName
         }
       }, false);
+      const newToken = (r && typeof r.token === 'string') ? r.token.trim() : '';
       state.userId = r.userId;
       state.access = r.access;
       state.refresh = r.refresh;
-      state.prefix = String(prefix || '').trim().slice(0, 6);
+      state.token = newToken;
+      state.prefix = newToken ? prefixOf(newToken) : String(prefix || '').trim().slice(0, 6);
       state.revs = state.revs || {};
-      state.recoverNote = '';
+      state.recoverNote = newToken
+        ? '已换发新同步令牌：旧令牌已失效，其他设备需用新令牌重新登录。'
+        : '';
+      if (newToken) lsSet(KEY_TOKEN, newToken);
       saveSession();
       state.status = 'ready';
       return r;
@@ -320,6 +335,20 @@
       state.status = 'idle';
       throw e;
     }
+  }
+
+  // 最近一次找回换发的同步令牌（仅找回流程写入；注册/登录不落盘，由用户自己保管）
+  function getToken() { return state.token || String(lsGet(KEY_TOKEN) || ''); }
+
+  // 修改恢复口令：需已登录（带 access token），并用当前同步令牌做二次确认。
+  async function resetRecovery(token, recovery) {
+    const e1 = checkToken(token); if (e1) throw new Error(e1);
+    const e2 = checkRecovery(recovery); if (e2) throw new Error(e2);
+    if (!state.refresh) throw new Error('请先登录云同步');
+    return await req('/v1/auth/reset-recovery', {
+      method: 'POST',
+      body: { token: String(token).trim(), recovery: recovery }
+    });
   }
 
   async function logout() {
@@ -332,6 +361,25 @@
   }
 
   // ---------- 同步 ----------
+  // 对话删除墓碑：本地删掉的线程要能同步到云端，否则下次合并会被远端旧快照复活。
+  function chatTombs() {
+    const t = lsJson(KEY_CHAT_TOMB, {});
+    return (t && typeof t === 'object' && !Array.isArray(t)) ? t : {};
+  }
+  function tombChat(threadId, fromCloud) {
+    if (!threadId || fromCloud) return;
+    const t = chatTombs();
+    t[String(threadId)] = Date.now();
+    lsSaveJson(KEY_CHAT_TOMB, t);
+  }
+  function untombChat(threadId) {
+    const t = chatTombs();
+    if (!(String(threadId) in t)) return;
+    delete t[String(threadId)];
+    lsSaveJson(KEY_CHAT_TOMB, t);
+  }
+  function clearChatTombs() { lsDel(KEY_CHAT_TOMB); }
+
   // 组装本机可同步的数据；settings / lock / offlineMode 一律不进来
   function localPayload() {
     const S = global.Store;
@@ -341,6 +389,9 @@
     if (typeof S.listChats === 'function') {
       S.listChats().forEach(t => { out.chats[t] = S.getChat(t) || []; });
     }
+    // 墓碑线程以空数组推上去，把云端旧内容覆盖掉
+    const tombs = chatTombs();
+    Object.keys(tombs).forEach(t => { if (!(t in out.chats)) out.chats[t] = []; });
     if (typeof S.getProfile === 'function') out.profile = S.getProfile() || null;
     if (typeof S.listImportant === 'function') out.important = S.listImportant() || [];
     return out;
@@ -372,14 +423,25 @@
       });
       Object.keys(byId).forEach(id => S.saveCase(byId[id]));
     } else if (kind === 'chats' && remote && typeof remote === 'object') {
+      const tombs = chatTombs();
       Object.keys(remote).forEach(t => {
         if (!Array.isArray(remote[t])) return;
         const local = S.getChat(t) || [];
+        // 本机已删除（墓碑）或远端已清空：删除传播，不复活
+        if (Object.prototype.hasOwnProperty.call(tombs, t)) return;
+        if (!remote[t].length) {
+          if (local.length) { S.clearChat(t); n++; }
+          return;
+        }
         if (remote[t].length > local.length) { S.saveChat(t, remote[t]); n++; }
       });
     } else if (kind === 'profile' && remote && typeof remote === 'object') {
-      S.setProfile(remote);
-      n++;
+      // 【数据丢失修复】此前无条件用远端覆盖本机：profile 没有时间戳，
+      // 而 syncAll 是「先 pull 再 push」，于是本机刚改的生辰/性别会被云端旧值吃掉再回推。
+      // 现在按 updatedAt 取新（Store.setProfile 会给本地改动盖章；远端值保留它自己的时间戳）。
+      const local = S.getProfile() || {};
+      const lt = Number(local.updatedAt || 0), rt = Number(remote.updatedAt || 0);
+      if (rt > lt) { S.setProfile(remote); n++; }
     } else if (kind === 'important' && Array.isArray(remote)) {
       const cur = {};
       (S.listImportant() || []).forEach(i => { if (i && i.date) cur[i.date] = i; });
@@ -410,11 +472,28 @@
       if (typeof fn !== 'function') return;
       S[name] = function () {
         const r = fn.apply(S, arguments);
+        // 对话删除要立墓碑（云端合并来的删除不再立，否则会来回打转）
+        if (name === 'clearChat') tombChat(arguments[0], merging);
+        else if (name === 'saveChat') untombChat(arguments[0]);
         markDirty();
         return r;
       };
     });
     S.__cloudHooked = true;
+  }
+
+  // 同步失败原因 → 可读中文（界面上要能直接给用户看，并给出下一步动作）
+  function readableSyncError(e) {
+    const code = (e && e.body && e.body.error) || (e && e.message) || '';
+    const status = e && e.status;
+    if (global.navigator && navigator.onLine === false) return '当前处于离线状态，联网后可重试。';
+    if (status === 401 || status === 403) return '登录已失效，请重新登录云同步。';
+    if (status === 409) return '云端数据已被其他设备修改，请重试同步。';
+    if (status === 413) return '本机数据超出云端单次同步上限，请先清理后再试。';
+    if (status >= 500) return '云端服务异常，请稍后重试。';
+    if (/Failed to fetch|NetworkError|网络|timeout/i.test(String(code))) return '网络连接失败，请检查网络后重试。';
+    if (!code) return '同步失败，请稍后重试。';
+    return '同步失败（' + String(code).slice(0, 40) + '），请稍后重试。';
   }
 
   async function pull() {
@@ -430,7 +509,7 @@
       n += quiet(() => mergeIntoLocal(k, s.data));
     }
     saveSession();
-    state.lastSyncAt = Date.now();
+    // lastSyncAt 只在「拉取 + 四类推送全部成功」后由 syncAll 更新：只拉成功不算同步完成
     return n;
   }
 
@@ -467,12 +546,18 @@
       // 用拉取前的快照推送会把远端刚更新的条目用旧值覆盖回去。
       const data = localPayload();
       for (const k of KINDS) await push(k, data);
+      // 墓碑已随 chats 推送落到云端（对应线程现在是空数组），本机不再需要保留
+      clearChatTombs();
       clearDirty();
+      state.lastSyncAt = Date.now();
+      state.lastError = '';
       saveSession();
       state.status = 'ready';
       return state.lastSyncAt;
     } catch (e) {
       state.status = state.refresh ? 'ready' : 'idle';
+      state.lastError = readableSyncError(e);
+      saveSession();
       throw e;
     }
   }
@@ -535,9 +620,10 @@
   const Cloud = {
     KINDS, state, THROTTLE,
     init, status, getServer, setServer, deviceName,
-    genToken, genRecovery, prefixOf, checkToken, checkRecovery,
-    register, unlock, recover, logout,
+    genToken, genRecovery, prefixOf, checkToken, checkRecovery, getToken,
+    register, unlock, recover, resetRecovery, logout,
     pull, push, syncAll, maybeSync, markDirty, clearDirty, dirtySince, hookStore,
+    chatTombs, tombChat, untombChat, clearChatTombs, readableSyncError,
     isReady, isLoggedIn,
     cryptoOk, fetchOk,
     req

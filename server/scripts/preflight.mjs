@@ -114,6 +114,32 @@ if (db) {
     if (!miss.length && needCols.every(c => haveCols.has(c))) {
       ok('users 表为令牌模式 + 明文落库（token_hash / token_prefix / recovery_hash 齐备）');
     }
+    // 找回口令明文列必须已经删掉：留着就等于拖库即接管全部账号
+    if (haveCols.has('recovery_code')) {
+      bad('users.recovery_code 明文列仍在 —— 执行 node scripts/db-init.mjs（或重启服务）跑完迁移');
+    } else {
+      ok('找回口令只存哈希（users.recovery_code 已移除）');
+    }
+
+    // 模型池 Key 必须加密落库
+    const keyCols = await client.query(
+      `select column_name from information_schema.columns
+       where table_schema='public' and table_name='ai_keys'`
+    );
+    const haveKeyCols = new Set(keyCols.rows.map(r => r.column_name));
+    for (const c of ['key_cipher', 'key_nonce', 'key_tag']) {
+      if (!haveKeyCols.has(c)) bad('ai_keys 表缺列 ' + c + ' —— 执行 node scripts/db-init.mjs 完成迁移');
+    }
+    const plain = await client.query(
+      'select count(*)::int as n from ai_keys where key_plain is not null'
+    );
+    if (plain.rows[0].n > 0) {
+      warn(
+        `模型池仍有 ${plain.rows[0].n} 把 Key 以明文存放 —— 确认 AI_KEY_MASTER 已配置后重启服务即自动加密`
+      );
+    } else if (haveKeyCols.has('key_cipher')) {
+      ok('模型池 Key 已全部加密落库（AES-256-GCM）');
+    }
 
     const ext = await client.query(`select 1 from pg_extension where extname='pgcrypto'`);
     if (!ext.rowCount) warn('pgcrypto 扩展未启用 —— 执行 node scripts/db-init.mjs 会自动建');

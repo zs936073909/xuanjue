@@ -49,6 +49,8 @@ function eq(name, a, b) {
 console.log('\n--- 云端错误码 → 中文文案 ---');
 eq('未开启代理', /暂未开启/.test(AI.friendlyProxyError('ai_proxy_disabled', 503)), true);
 eq('每日限次用完', /已用完/.test(AI.friendlyProxyError('daily_limit_reached', 429)), true);
+eq('全站额度用完', /全站今日额度/.test(AI.friendlyProxyError('global_daily_limit_reached', 429)), true);
+eq('全站额度文案含自助入口', /Key/.test(AI.friendlyProxyError('global_daily_limit_reached', 429)), true);
 eq('限流提示', /太快/.test(AI.friendlyProxyError('rate_limited', 429)), true);
 eq('上游超时', /超时/.test(AI.friendlyProxyError('upstream_timeout', 504)), true);
 eq('上游不可达', /连不上/.test(AI.friendlyProxyError('upstream_unreachable', 502)), true);
@@ -149,6 +151,13 @@ ctx.Cloud = cloudMock;
   eq('限次错误已汉化', /已用完/.test(proxyErr.message), true);
   eq('限次错误带状态码', proxyErr.status, 429);
   eq('限次错误带代理码', proxyErr.proxyCode, 'daily_limit_reached');
+
+  // 全站额度用尽（新错误码）：同样汉化并带码，且不回落直连
+  nextReply = () => { const e = new Error('global_daily_limit_reached'); e.status = 429; e.body = { error: 'global_daily_limit_reached' }; throw e; };
+  proxyErr = null;
+  try { await AI.proxyChat([{ role: 'user', content: 'x' }], {}, 0.6, 100); } catch (e) { proxyErr = e; }
+  eq('全站额度错误已汉化', /全站今日额度/.test(proxyErr.message), true);
+  eq('全站额度错误带代理码', proxyErr.proxyCode, 'global_daily_limit_reached');
 
   // ---------- 6. proxyQuota ----------
   console.log('\n--- 额度查询 ---');

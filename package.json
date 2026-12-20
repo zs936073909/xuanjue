@@ -1,6 +1,6 @@
 {
   "name": "xuanjue",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "description": "玄决 · 以传统术数为文化视角的个人梳理工具（不预测，不替你做决定）",
   "private": true,
   "main": "index.html",
@@ -15,7 +15,7 @@
     "test:daliuren": "node test-daliuren.js",
     "test:ziwei": "node test-ziwei-bazi.js",
     "test:calendar": "node test_calendar.js",
-    "test": "node test_core.js && node test_calendar.js && node test-daliuren.js && node test-ziwei-bazi.js && node test_ai_proxy.js && node test_dom.mjs",
+    "test": "node test_core.js && node test_calendar.js && node test-daliuren.js && node test-ziwei-bazi.js && node test_ai_proxy.js && node test_decision.js && node test_dom.mjs && node test_webapp_dom.mjs && node test_engines_sync.mjs",
     "cap:sync": "npm run build:www && cap sync",
     "cap:open": "cap open android",
     "android:build": "npm run build:www && cap sync android && cd android && ./gradlew assembleDebug"

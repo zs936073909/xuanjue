@@ -13,7 +13,7 @@ import {
   verifyToken
 } from '../lib/auth.js';
 import { assertToken, assertRecovery, assertDeviceName } from '../lib/validate.js';
-import { tooManyLoginAttempts, clearLoginAttempts } from '../lib/ratelimit.js';
+import { tooManyLoginAttempts, clearLoginAttempts, tooManyGlobal } from '../lib/ratelimit.js';
 import { getEnv } from '../lib/env.js';
 import crypto from 'node:crypto';
 import { q } from '../lib/db.js';
@@ -33,6 +33,11 @@ export async function registerAuth(app) {
   // 创建账号：令牌 + 找回口令。
   app.post('/register', async (req, reply) => {
     if (!ALLOW_SIGNUP) return reply.code(403).send({ error: 'signup_disabled' });
+    // 注册是唯一能「无成本造出新账号」的入口，每个新账号还白得一份每日 AI 额度，
+    // 所以必须限速。按 IP 的桶可被伪造 XFF 绕过，这里再叠一层全局桶。
+    if (tooManyGlobal('register')) {
+      return reply.code(429).send({ error: 'too_many_attempts' });
+    }
     const token = assertToken(req.body?.token);
     const recovery = assertRecovery(req.body?.recovery);
     const deviceName = assertDeviceName(req.body?.deviceName);
@@ -43,9 +48,9 @@ export async function registerAuth(app) {
 
     const userId = (
       await q(
-        `insert into users (token_hash, token_prefix, recovery_code, recovery_hash)
-         values ($1,$2,$3,$4) returning id`,
-        [tokenHash, token.slice(0, 6), recovery, hashToken(recovery)]
+        `insert into users (token_hash, token_prefix, recovery_hash)
+         values ($1,$2,$3) returning id`,
+        [tokenHash, token.slice(0, 6), hashToken(recovery)]
       )
     ).rows[0].id;
 
@@ -96,6 +101,15 @@ export async function registerAuth(app) {
     if (!u.rowCount || u.rows[0].suspended) {
       return reply.code(403).send({ error: 'account_suspended' });
     }
+    // 吊销水位：找回会轮换同步令牌并把水位推到此刻，早于它的 refresh 一律作废
+    // （否则捡到旧 refresh 的人仍能续期进账号，「找回 = 把账号抢回来」只是半成品）
+    const rv = await q('select revoked_at from token_revocations where user_id=$1', [payload.sub]);
+    if (rv.rowCount) {
+      const revokedMs = new Date(rv.rows[0].revoked_at).getTime();
+      if (Number(payload.iat || 0) * 1000 < revokedMs) {
+        return reply.code(401).send({ error: 'invalid_refresh' });
+      }
+    }
     revokedJti.set(payload.jti, payload.exp * 1000);
     const pair = await issueTokens(payload.sub, `device:${payload.did}`, req, payload.did);
     return reply.send(pair);
@@ -145,9 +159,30 @@ export async function registerAuth(app) {
         reason: user.suspended_reason || '该账号已被管理员停用。'
       });
     }
+
+    // 轮换同步令牌：找回口令一旦用过就当作可能已泄露处理 —— 旧令牌立即作废。
+    // 以前这里只发新会话、不动 token_hash，等于「谁捡到旧令牌谁就能一直用」，
+    // 找回口令的语义（把账号抢回来）根本没实现。
+    // 代价：用户其他设备上的旧令牌会失效，需要用这里回的新令牌重新登录 —— 客户端必须落盘并展示它。
+    const newToken = crypto.randomBytes(24).toString('base64url'); // 32 位，符合 assertToken
+    await q('update users set token_hash=$1, token_prefix=$2, last_seen_at=now() where id=$3', [
+      hashToken(newToken),
+      newToken.slice(0, 6),
+      user.id
+    ]);
+    // 同时把会话吊销水位推到此刻：此前签发的 refresh 全部作废。
+    // 水位用**应用进程自己的时钟**并回退 10 秒：本次刚签发的 refresh 必须落在水位之后
+    // （否则时钟稍有偏差就会「刚找回就掉线」），而 30 天有效期的旧令牌晚 10 秒作废毫无影响。
+    const revokedAt = new Date(Date.now() - 10_000);
+    await q(
+      `insert into token_revocations (user_id, revoked_at) values ($1, $2)
+       on conflict (user_id) do update set revoked_at = excluded.revoked_at`,
+      [user.id, revokedAt]
+    );
+
     const pair = await issueTokens(user.id, deviceName, req);
     await audit(user.id, 'recover', req);
-    return reply.send({ userId: user.id, ...pair });
+    return reply.send({ userId: user.id, token: newToken, ...pair });
   });
 
   // 重置恢复口令：需提供令牌与新口令。
@@ -155,15 +190,20 @@ export async function registerAuth(app) {
     const token = assertToken(req.body?.token);
     const newRecovery = assertRecovery(req.body?.recovery);
 
+    // 与 /unlock 同样是「拿一个秘密换权限」，必须同样限速，否则它是更快的爆破通道。
+    const blocked = tooManyLoginAttempts(req.ip, 'reset:' + tokenHash8(token));
+    if (blocked) {
+      return reply.code(429).send({ error: blocked === 'ip' ? 'too_many_attempts' : 'account_locked' });
+    }
+    if (tooManyGlobal('reset-recovery')) {
+      return reply.code(429).send({ error: 'too_many_attempts' });
+    }
+
     const r = await q('select id from users where token_hash=$1', [hashToken(token)]);
     const row = r.rows[0];
     if (!row) return reply.code(401).send({ error: 'bad_token' });
 
-    await q('update users set recovery_code=$1, recovery_hash=$2 where id=$3', [
-      newRecovery,
-      hashToken(newRecovery),
-      row.id
-    ]);
+    await q('update users set recovery_hash=$1 where id=$2', [hashToken(newRecovery), row.id]);
     await audit(row.id, 'reset_recovery', req);
     return reply.send({ ok: true });
   });

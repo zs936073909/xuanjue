@@ -132,10 +132,75 @@ function splitList(s) {
   return str(s).split(/[\n；;、]+/).map(x => x.trim()).filter(Boolean);
 }
 
+/* 档案筛选：搜索 + 状态 + 问题类型（纯函数，桌面端与单测共用）
+   state: 'all'（全部）/ 'due'（该回头看了：到期+逾期）/ 'wait'（还没到）/ 'done'（已复盘）
+   q: 关键词，匹配标题、描述、问题类型、问题卡、判断与复盘备注；忽略大小写 */
+function filterCases(cases, filter) {
+  const f = filter || {};
+  const q = str(f.q).trim().toLowerCase();
+  const state = f.state || 'all';
+  const qType = f.qType || '';
+  return (cases || []).map(migrate).filter(c => {
+    if (qType && c.qType !== qType) return false;
+    if (state !== 'all') {
+      const s = dueState(c).state;
+      if (state === 'due') { if (s !== 'due' && s !== 'late') return false; }
+      else if (s !== state) return false;
+    }
+    if (!q) return true;
+    const hay = [
+      c.title, c.desc, c.qType,
+      c.card && c.card.choice, c.card && c.card.worry, c.card && c.card.unchecked,
+      c.plan && c.plan.judgment, c.plan && c.plan.action, c.plan && c.plan.signals,
+      c.review && c.review.note
+    ].map(v => str(v)).join('\n').toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+/* 单条案例的纯文本摘要（复制给朋友 / 贴进笔记用）：只列用户自己写下的内容，不渲染盘面 */
+function caseSummaryText(c) {
+  const m = migrate(c || {});
+  const lines = [];
+  lines.push('【玄决 · 问事记录】' + (str(m.title) || '未命名问事'));
+  if (m.qType) lines.push('类型：' + m.qType);
+  if (m.createdAt) {
+    const d = new Date(m.createdAt);
+    if (!isNaN(d.getTime())) {
+      const p = n => String(n).padStart(2, '0');
+      lines.push('起课：' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()));
+    }
+  }
+  if (str(m.desc).trim()) lines.push('', '问题：' + str(m.desc).trim());
+  const cardLabels = [
+    ['choice', '在什么之间选'], ['deadline', '什么时候要定'], ['control', '能控制的部分'],
+    ['worry', '最担心的'], ['unchecked', '还没核实的']
+  ];
+  const cardLines = cardLabels.filter(([k]) => str(m.card && m.card[k]).trim()).map(([k, label]) => label + '：' + str(m.card[k]).trim());
+  if (cardLines.length) lines.push('', '问题卡：', ...cardLines.map(x => '  ' + x));
+  const planLines = [];
+  if (str(m.plan.judgment).trim()) planLines.push('当时的判断：' + str(m.plan.judgment).trim());
+  if (str(m.plan.action).trim()) planLines.push('打算做什么：' + str(m.plan.action).trim());
+  if (str(m.plan.signals).trim()) planLines.push('预期看到的信号：' + str(m.plan.signals).trim());
+  if (planLines.length) lines.push('', '我的判断：', ...planLines.map(x => '  ' + x));
+  if (isReviewed(m)) {
+    const rv = m.review || {};
+    const rvLines = [];
+    if (rv.happened && OUTCOME_LABEL[rv.happened]) rvLines.push('实际走向：' + OUTCOME_LABEL[rv.happened]);
+    if (rv.basis) rvLines.push('当时的依据：' + rv.basis);
+    if (rv.action) rvLines.push('有没有行动：' + rv.action);
+    if (str(rv.note).trim()) rvLines.push('备注：' + str(rv.note).trim());
+    if (rvLines.length) lines.push('', '复盘：', ...rvLines.map(x => '  ' + x));
+  }
+  lines.push('', '—— 玄决不预测现实，也不替你做决定。以上只记录当时怎么想、后来怎样。');
+  return lines.join('\n');
+}
+
 window.XD = {
   DAY, OUTCOMES, OUTCOME_LABEL,
   blankCard, blankPlan, blankReview,
   migrate, isReviewed, cardFilled, vagueReason, topicHint,
-  reviewAt, dueState, stats, exportJSON, splitList
+  reviewAt, dueState, stats, exportJSON, splitList,
+  filterCases, caseSummaryText
 };
 })();

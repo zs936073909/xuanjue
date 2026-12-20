@@ -18,11 +18,19 @@ exception when insufficient_privilege then
   raise notice 'pgcrypto: 当前角色无 CREATE EXTENSION 权限，跳过（PG13+ 的 gen_random_uuid 为内置函数，不影响使用）';
 end $$;
 
+-- 一次性迁移登记表：补救型迁移（改数据而非改结构）只该跑一次，
+-- 否则管理员事后的手工调整会在下次部署时被无声覆盖（见文末「复位 suspect Key」）。
+create table if not exists schema_migrations (
+  id         text primary key,
+  applied_at timestamptz not null default now()
+);
+
 create table if not exists users (
   id            uuid primary key default gen_random_uuid(),
   token_hash    text not null unique,        -- 同步令牌的 SHA-256 哈希（不可逆）
   token_prefix  text not null,               -- 令牌前 6 位，用于「找回」时确认账号存在
-  recovery_code text,                        -- 找回口令（服务端可读，仅用于身份确认）
+  -- 找回口令只存 SHA-256 哈希（与令牌同一套处理）。明文列 recovery_code 已于 2026-12 移除：
+  -- 找回口令是「能换发新令牌」的最高凭证，明文落库等于拖库即接管全部账号。
   recovery_hash text,                        -- 找回口令 SHA-256，用于校验
   created_at    timestamptz not null default now(),
   last_seen_at  timestamptz,
@@ -33,6 +41,15 @@ create table if not exists users (
   suspended_reason text,
   ai_daily_limit int,
   ai_rate_per_min int
+);
+
+-- 会话吊销水位：找回（令牌轮换）后，早于该时刻签发的 refresh 一律作废。
+-- 为什么需要它：同步令牌轮换只让「旧令牌登不进来」，但已经签发出去的 refresh（30 天）
+-- 仍然是有效凭证 —— 不加这道水位，捡到旧 refresh 的人照样能续期进账号，
+-- 「找回 = 把账号抢回来」就只是半成品。access（15 分钟）不吊销，代价可接受。
+create table if not exists token_revocations (
+  user_id    uuid primary key references users(id) on delete cascade,
+  revoked_at timestamptz not null default now()
 );
 
 create table if not exists devices (
@@ -69,7 +86,6 @@ create index if not exists ops_user_ts on ops(user_id, ts);
 -- 注意：create table if not exists 在表已存在时整句跳过，故新列必须显式 add column if not exists。
 alter table users add column if not exists token_hash    text;
 alter table users add column if not exists token_prefix  text;
-alter table users add column if not exists recovery_code text;
 alter table users add column if not exists recovery_hash text;
 alter table users add column if not exists suspended     boolean not null default false;
 alter table users add column if not exists suspended_reason text;
@@ -93,6 +109,34 @@ begin
     end;
   end if;
 end $$;
+
+-- ============ 迁移：找回口令明文 → 只留哈希（2026-12） ============
+-- 背景：早期版本把找回口令明文存进 users.recovery_code（"服务端可读，仅用于身份确认"）。
+--   但找回口令能换发新令牌，等同账号最高凭证 —— 明文落库意味着拖库/备份泄露/平台侧人员
+--   都能直接接管全部账号，也让"哈希校验"形同虚设。
+-- 现在：只留 SHA-256（与令牌同一套 hashToken 实现：sha256(utf8) 的十六进制小写）。
+--   存量明文就地转哈希后删列；admin 后台的用户搜索改为按哈希比对（见 routes/admin.js）。
+-- sha256(bytea) 是 PG11+ 内置函数，不依赖 pgcrypto；convert_to 保证与 JS 的 utf8 编码一致。
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'users' and column_name = 'recovery_code'
+  ) then
+    update users
+       set recovery_hash = encode(sha256(convert_to(recovery_code, 'UTF8')), 'hex')
+     where recovery_code is not null
+       and recovery_code <> ''
+       and (
+         recovery_hash is null
+         or recovery_hash <> encode(sha256(convert_to(recovery_code, 'UTF8')), 'hex')
+       );
+    alter table users drop column recovery_code;
+  end if;
+end $$;
+
+-- 找回按前缀取候选：没有索引时是全表扫描，用户量上来后每次找回都扫全表。
+create index if not exists users_token_prefix on users(token_prefix);
 
 -- 快照：密文列 → 明文 JSON 列。老数据（密文）无法解开，直接丢弃列以免阻塞读写。
 alter table snapshots add column if not exists data jsonb;
@@ -123,14 +167,27 @@ create table if not exists ai_usage (
   primary key (user_id, day)
 );
 
+-- 审计日志：谁（用户 / 管理员）对谁做了什么。
+--   user_id   = 发起动作的普通用户（App 侧动作）
+--   admin_id  = 发起动作的管理员（后台动作；外键在 admins 建好后补）
+--   target_id = 动作作用的对象用户（管理员查看/封禁/代登某个用户时）
+-- 为什么要拆三列：早期把「管理员 id 或目标用户 id」混塞进 user_id，
+--   而 admins.id 并不在 users 表里 → 外键直接报错、整条审计被 .catch 静默吞掉，
+--   后台其实一条审计都没留下。拆开后语义清楚，且外键都能成立。
+-- 为什么 user_id/target_id 用 on delete set null 而不是 cascade：
+--   删号后审计记录必须留存（否则「谁在什么时候被谁删了」无从追溯）。
 create table if not exists audit_log (
   id            bigserial primary key,
-  user_id       uuid references users(id) on delete cascade,
+  user_id       uuid references users(id) on delete set null,
+  admin_id      uuid,
+  target_id     uuid references users(id) on delete set null,
   action        text not null,
   ip            inet,
   ua            text,
   ts            timestamptz not null default now()
 );
+create index if not exists audit_log_user_ts on audit_log(user_id, ts desc);
+create index if not exists audit_log_target_ts on audit_log(target_id, ts desc);
 
 -- ============ 管理员账号（独立用户名密码体系） ============
 -- 与「同步令牌」是两套独立的体系：管理员进的是后台，用户进的是 App。
@@ -147,6 +204,34 @@ create table if not exists admins (
   created_at    timestamptz not null default now(),
   last_login_at timestamptz
 );
+
+-- ============ 迁移：audit_log 拆列 + 外键改 set null ============
+alter table audit_log add column if not exists admin_id  uuid;
+alter table audit_log add column if not exists target_id uuid;
+do $$
+begin
+  -- 老库的 user_id 外键是 on delete cascade（删号连带删审计），换成 set null 保留痕迹
+  if exists (select 1 from pg_constraint where conname = 'audit_log_user_id_fkey') then
+    alter table audit_log drop constraint audit_log_user_id_fkey;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'audit_log_user_id_setnull_fkey') then
+    alter table audit_log
+      add constraint audit_log_user_id_setnull_fkey
+      foreign key (user_id) references users(id) on delete set null;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'audit_log_target_id_fkey') then
+    alter table audit_log
+      add constraint audit_log_target_id_fkey
+      foreign key (target_id) references users(id) on delete set null;
+  end if;
+  if not exists (select 1 from pg_constraint where conname = 'audit_log_admin_id_fkey') then
+    alter table audit_log
+      add constraint audit_log_admin_id_fkey
+      foreign key (admin_id) references admins(id) on delete set null;
+  end if;
+end $$;
+create index if not exists audit_log_user_ts on audit_log(user_id, ts desc);
+create index if not exists audit_log_target_ts on audit_log(target_id, ts desc);
 
 -- ============ AI 模型池（多厂商 / 多模型 / 多 Key / 难度分级路由） ============
 -- 站长诉求：「多个厂商换着来，不同模型也会换」「按问题难易程度调用同一厂商的不同档位模型」。
@@ -179,18 +264,35 @@ create table if not exists ai_models (
   unique (provider_id, model)
 );
 
--- Key 明文落库（与用户数据一致的决策）。接口默认只回掩码，要看全文需单独请求。
+-- Key 加密落库（AES-256-GCM，主密钥只在 AI_KEY_MASTER 环境变量里）。
+-- 【2026-12 变更】原先 key_plain 明文落库，理由是「与用户数据一致、后台要能看全文」。
+--   但这两者不是一回事：用户数据明文是站长明确的产品决策，而模型池 Key 是**站长自己的钱**，
+--   明文落库意味着拖库/备份泄露/平台侧人员都能直接拿去刷额度。
+--   现在与用户自带 Key（ai_proxy_config）同一套：key_cipher + key_nonce(12) + key_tag(16)。
+--   存量明文由 lib/migrate.js 在启动期加密后把 key_plain 置 NULL（SQL 侧做不到 AES-GCM）。
+--   key_plain 保留为可空兼容列：主密钥缺失时迁移会跳过，路由仍能读旧行（并打警告），
+--   等站长补上 AI_KEY_MASTER 后下次启动即自动加密。
+-- 后台要「看全文」走 POST /ai/keys/:id/reveal（需二次输入管理员口令 + 审计留痕）。
 create table if not exists ai_keys (
   id          uuid primary key default gen_random_uuid(),
   provider_id uuid not null references ai_providers(id) on delete cascade,
   label       text,
-  key_plain   text not null,
+  key_plain   text,                           -- 迁移期兼容列，加密完成后为 NULL
+  key_cipher  bytea,                          -- AES-256-GCM 密文
+  key_nonce   bytea,                          -- 12 字节 GCM nonce
+  key_tag     bytea,                          -- 16 字节 GCM tag
   status      text not null default 'active' check (status in ('active','disabled','suspect')),
   fails       int not null default 0,        -- 连续失败计数，超过阈值自动标 suspect
   last_ok_at  timestamptz,
   last_fail_at timestamptz,
   created_at  timestamptz not null default now()
 );
+-- 老库升级：补三列 + 去掉 key_plain 的 NOT NULL（否则加密后置 NULL 会失败）
+alter table ai_keys add column if not exists key_plain  text;
+alter table ai_keys alter column key_plain drop not null;
+alter table ai_keys add column if not exists key_cipher bytea;
+alter table ai_keys add column if not exists key_nonce  bytea;
+alter table ai_keys add column if not exists key_tag    bytea;
 create index if not exists ai_keys_provider on ai_keys(provider_id, status);
 
 -- 路由决策留痕：哪次提问、多难、选了哪个厂商哪个模型哪把 Key、结果如何。
@@ -307,6 +409,13 @@ select p.id, v.model, v.display_name, v.tier, 20, true
 -- 5) 复位被误熔断的 Key：404/429/5xx 都不是 Key 的错（已在路由层修正判定），
 --    库里那些被旧逻辑打成 suspect 的 Key 恢复为 active，fails 清零。
 --    只复位「自动熔断」的 suspect，不动管理员手工停用的 disabled。
-update ai_keys
-   set status = 'active', fails = 0
- where status = 'suspect';
+-- 【2026-12】改为带版本号的一次性迁移：这段是"补救动作"而不是结构定义，
+--    每次启动都跑一遍的话，日后管理员**故意**把某把 Key 标成 suspect（比如怀疑泄露、
+--    想先停用观察）会在下次部署时被无声复活。补救只该发生一次。
+do $$
+begin
+  if not exists (select 1 from schema_migrations where id = '2026-10_reset_suspect_keys') then
+    update ai_keys set status = 'active', fails = 0 where status = 'suspect';
+    insert into schema_migrations (id) values ('2026-10_reset_suspect_keys');
+  end if;
+end $$;

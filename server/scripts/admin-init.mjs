@@ -9,7 +9,7 @@
 // 幂等：默认「已存在就跳过」，避免误覆盖线上密码；要改密码显式加 --reset。
 // 密码只在创建那一刻用于哈希，不落日志、不落盘。
 import { q, pool } from '../lib/db.js';
-import { hashPassword, assertAdminUsername, assertAdminPassword } from '../lib/adminauth.js';
+import { hashPassword, assertAdminUsername, assertNewAdminPassword } from '../lib/adminauth.js';
 import crypto from 'node:crypto';
 
 const args = process.argv.slice(2);
@@ -31,7 +31,7 @@ if (has('random') || !password) {
   console.info('[admin:init] 已生成随机密码（只显示这一次，请立即保存）：');
   console.info('  ' + password);
 }
-assertAdminPassword(password);
+assertNewAdminPassword(password);
 
 const existing = await q('select id from admins where username=$1', [username]);
 if (existing.rowCount && !has('reset')) {

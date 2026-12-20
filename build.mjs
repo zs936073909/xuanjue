@@ -22,12 +22,29 @@ const MINIFY = !process.argv.includes('--no-minify');
 const XHS_EXCLUDE_JS = ['bio-unlock.js'];
 let MODE = process.argv.includes('vendor') ? 'vendor' : 'www';
 if (process.argv.includes('xhs')) MODE = 'xhs';
+if (process.argv.includes('webapp')) MODE = 'webapp';
 
 // 原样镜像到 www 的静态资源
 const STATIC_DIRS = ['css', 'data', 'img'];
 const STATIC_FILES = ['index.html', 'manifest.json', 'icon-192.png', 'icon-512.png'];
 // data/ 由 Service Worker 的 DATA_CACHE 运行时缓存（网络优先），不进安装期预缓存
 const PRECACHE_SKIP_PREFIX = ['data/', 'service-worker.js'];
+// 按需懒加载的大库（塔罗 / 奇门 / 紫微）不进安装期预缓存：
+// 预缓存会在首次访问时把它们全量拉下来（≈920KB），而绝大多数用户首屏根本用不到。
+// 改为运行时缓存：点对应法门时再加载，加载过就留在缓存里，离线仍可用。
+const PRECACHE_SKIP_FILES = [
+  'js/iztro.min.js',
+  'js/vendor/tarot-kit.min.js',
+  'js/vendor/qimendunjia-standalone.min.js'
+];
+
+// webapp/js/engines 与 js/ 是同一批引擎的物理拷贝（桌面端与 APK 端同源）。
+// 这里以 js/ 为唯一来源单向生成，避免「改了一边忘了另一边」的静默漂移。
+const WEBAPP_ENGINES = [
+  'lunar.js', 'huangli.js', 'daliuren.js', 'liuyao.js', 'shushu.js', 'hehun.js',
+  'classics.js', 'ziwei-patterns.js', 'ziwei-solar.js', 'iztro.min.js'
+];
+const WEBAPP_VENDOR = ['lunar-javascript.min.js', 'qimendunjia-standalone.min.js', 'tarot-kit.min.js'];
 
 // vendor 大库：npm 包 → window.X 全局（见 build/*-entry.js）
 // notice 会写在产物首行，标明来源、版本与许可证，避免打包后无法追溯（供应链透明度）。
@@ -116,7 +133,9 @@ function walkFiles(dir, rel, acc) {
 
 function assetList() {
   const files = walkFiles(WWW, '', []);
-  const include = files.filter((r) => !PRECACHE_SKIP_PREFIX.some((p) => r === p || r.startsWith(p)));
+  const include = files.filter(
+    (r) => !PRECACHE_SKIP_PREFIX.some((p) => r === p || r.startsWith(p)) && !PRECACHE_SKIP_FILES.includes(r)
+  );
   const list = ['./'].concat(include.map((r) => './' + r));
   list.sort((a, b) => (a === './' ? -1 : b === './' ? 1 : a.localeCompare(b)));
   return list;
@@ -247,7 +266,32 @@ function packZip(srcDir, zipPath) {
   return kb(fs.statSync(tgt).size);
 }
 
+// ---------- webapp：把 js/ 的引擎单向同步到 webapp/js/engines ----------
+// 桌面端（webapp/，Render 线上对外服务的那套 UI）与 APK 端共用同一批排盘引擎。
+// 之前两边是各自维护的物理拷贝，改一边忘了另一边就会静默漂移 —— 而线上跑的是 webapp 那份。
+// 现在以 js/ 为唯一来源，`node build.mjs webapp` 一键同步，`npm test` 里有漂移断言。
+function syncWebappEngines() {
+  const dst = path.join(ROOT, 'webapp', 'js', 'engines');
+  let n = 0;
+  for (const f of WEBAPP_ENGINES) {
+    const src = path.join(JS_SRC, f);
+    if (!fs.existsSync(src)) { log('  ! 缺少', path.join('js', f), '跳过'); continue; }
+    copyFile(src, path.join(dst, f));
+    n++;
+  }
+  for (const f of WEBAPP_VENDOR) {
+    const src = path.join(JS_SRC, 'vendor', f);
+    if (!fs.existsSync(src)) { log('  ! 缺少', path.join('js/vendor', f), '跳过'); continue; }
+    copyFile(src, path.join(dst, 'vendor', f));
+    n++;
+  }
+  const decSrc = path.join(JS_SRC, 'decision.js');
+  if (fs.existsSync(decSrc)) { copyFile(decSrc, path.join(ROOT, 'webapp', 'js', 'decision.js')); n++; }
+  log('[webapp] 已从 js/ 同步 ' + n + ' 个引擎文件到 webapp/js/engines');
+}
+
 if (MODE === 'vendor') await buildVendor();
+else if (MODE === 'webapp') syncWebappEngines();
 else if (MODE === 'xhs') {
   await buildXhs();
   const zip = 'releases/xuanjue-v1.5.0-xhs-tool.zip';
