@@ -9,7 +9,7 @@
 //   /status 仍公开：它不花钱，前端要靠它判断「服务端到底有没有配向量库」。
 
 import { searchKb, kbStatus } from '../lib/kb.mjs';
-import { embeddingConfigured } from '../lib/embed.mjs';
+import { embeddingConfigured, embeddingStatus } from '../lib/embed.mjs';
 import { tooManyGlobal } from '../lib/ratelimit.js';
 import { requireAuth } from '../lib/auth.js';
 
@@ -40,6 +40,7 @@ timer.unref?.();
 export async function registerKb(app) {
   app.get('/status', async () => {
     const st = kbStatus();
+    const em = embeddingStatus();
     return {
       ok: st.ok,
       ready: st.ready,
@@ -47,7 +48,10 @@ export async function registerKb(app) {
       model: st.meta ? st.meta.model : null,
       dim: st.meta ? st.meta.dim : null,
       count: st.meta ? st.meta.count : 0,
-      embeddingConfigured: embeddingConfigured()
+      embeddingConfigured: embeddingConfigured(),
+      // 熔断状态只给状态与重试等待，不暴露任何上游响应或密钥
+      embeddingCircuit: em.breaker.state,
+      embeddingRetryAfterMs: em.breaker.retryAfterMs
     };
   });
 
@@ -64,25 +68,55 @@ export async function registerKb(app) {
 
     const st = kbStatus();
     if (!st.ready) {
+      reply.header('retry-after', '60');
       return reply.code(503).send({
         error: '知识库未就绪：' + (st.reason || 'unknown'),
         reason: st.reason || 'unknown'
       });
     }
+    // 整次检索（embedding + 向量扫描）设上限：上游卡住时尽快失败，
+    // 客户端立刻回退本地关键词检索，而不是让页面一直转圈。
+    const timeoutMs = Number(process.env.KB_SEARCH_TIMEOUT_MS) || 25000;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
-      const out = await searchKb(query, {
-        k: Number(body.k) || 5,
-        minScore: body.minScore === undefined ? 0.15 : Number(body.minScore)
-      });
+      const out = await Promise.race([
+        searchKb(query, {
+          k: Number(body.k) || 5,
+          minScore: body.minScore === undefined ? 0.15 : Number(body.minScore),
+          signal: ac.signal
+        }),
+        new Promise((_, reject) => {
+          ac.signal.addEventListener('abort', () => {
+            const e = new Error('kb_timeout');
+            e.code = 'kb_timeout';
+            reject(e);
+          }, { once: true });
+        })
+      ]);
       return out;
     } catch (err) {
-      const status = err.code === 'embed_quota' ? 429 : 502;
-      // 细节只进服务端日志：上游错误消息可能带账号/Key 线索，不能回给未鉴权的调用方。
-      req.log.warn({ err: err.message, code: err.code }, 'kb search failed');
-      return reply.code(status).send({
-        error: status === 429 ? '检索额度暂时用尽，请稍后再试' : '检索服务暂时不可用',
-        code: err.code === 'embed_quota' ? 'embed_quota' : 'kb_unavailable'
-      });
+      const code = err && err.code;
+      let status = 502;
+      let error = '检索服务暂时不可用';
+      let outCode = 'kb_unavailable';
+      if (code === 'embed_quota') {
+        status = 429; error = '检索额度暂时用尽，请稍后再试'; outCode = 'embed_quota';
+      } else if (code === 'embed_not_configured') {
+        status = 503; error = '向量检索未配置'; outCode = 'embed_not_configured';
+      } else if (code === 'embed_circuit_open') {
+        status = 503; error = '向量检索暂时不可用，已熔断'; outCode = 'embed_circuit_open';
+      } else if (code === 'kb_timeout' || code === 'embed_timeout' || code === 'embed_aborted') {
+        status = 504; error = '检索超时，请稍后再试'; outCode = 'kb_timeout';
+      } else if (code === 'embed_network') {
+        status = 502; error = '向量服务连接失败'; outCode = 'kb_unavailable';
+      }
+      if (status === 429 || status === 503 || status === 504) reply.header('retry-after', '2');
+      // 细节只进服务端日志：上游错误消息可能带账号/Key 线索，不能回给调用方。
+      req.log.warn({ err: err && err.message, code }, 'kb search failed');
+      return reply.code(status).send({ error, code: outCode });
+    } finally {
+      clearTimeout(timer);
     }
   });
 }

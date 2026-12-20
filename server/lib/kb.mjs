@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LRUCache } from 'lru-cache';
 import { embedTexts, embeddingConfigured } from './embed.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -20,6 +21,9 @@ const INDEX_FILE = path.join(KB_DIR, 'index.json');
 const VEC_FILE = path.join(KB_DIR, 'vectors.i8');
 
 let _state = null; // { meta, buf, i8, passages: Map, ready, error }
+let _stateAt = 0;
+// 加载失败（如索引文件暂时不可读）不永久缓存：30 秒后允许重试，避免一次抖动锁死整个进程。
+const FAIL_RETRY_MS = 30000;
 
 function loadPassages() {
   const map = new Map();
@@ -55,9 +59,10 @@ function loadPassages() {
 
 /** 懒加载索引；失败时返回 {ok:false, reason} 而不抛错。 */
 export function kbStatus() {
-  if (_state) return _state;
+  if (_state && (_state.ready || Date.now() - _stateAt < FAIL_RETRY_MS)) return _state;
   const st = { ok: false, ready: false, reason: '', meta: null, buf: null, passages: null };
   _state = st;
+  _stateAt = Date.now();
   try {
     if (!embeddingConfigured()) { st.reason = 'embedding_key_missing'; return st; }
     if (!fs.existsSync(INDEX_FILE) || !fs.existsSync(VEC_FILE)) { st.reason = 'index_missing'; return st; }
@@ -100,32 +105,12 @@ function quantize(vec) {
 /**
  * 查询向量缓存：同一句查询（问事原话 + 盘面特征拼接）在短时间内常被重复提交
  * （用户反复点「深度解读」、多端同问），而 embedding 是要花钱的外部调用。
- * 这里做一层小 LRU，命中就完全跳过上游请求。
+ * 用 lru-cache 做 TTL + 容量上限，命中就完全跳过上游请求。
+ * 另加单飞（single-flight）：并发提交同一句查询时只发一次 embedding 请求。
  */
-const QUERY_CACHE_MAX = 200;
-const QUERY_CACHE_TTL = 10 * 60 * 1000;
-const _queryCache = new Map(); // key -> { q: Int8Array, at: number }
-
-function cachedQuery(key) {
-  const hit = _queryCache.get(key);
-  if (!hit) return null;
-  if (Date.now() - hit.at > QUERY_CACHE_TTL) {
-    _queryCache.delete(key);
-    return null;
-  }
-  // 刷新 LRU 顺序
-  _queryCache.delete(key);
-  _queryCache.set(key, hit);
-  return hit.q;
-}
-
-function cacheQuery(key, q) {
-  _queryCache.set(key, { q, at: Date.now() });
-  while (_queryCache.size > QUERY_CACHE_MAX) {
-    const oldest = _queryCache.keys().next().value;
-    _queryCache.delete(oldest);
-  }
-}
+const queryCache = new LRUCache({ max: 200, ttl: 10 * 60 * 1000 });
+const resultCache = new LRUCache({ max: 200, ttl: 5 * 60 * 1000 });
+const _inflight = new Map(); // key -> Promise<number[][]>
 
 /**
  * 向量检索。
@@ -138,14 +123,26 @@ export async function searchKb(query, opts = {}) {
   const q = String(query || '').trim();
   if (!q) return { ok: true, results: [], model: st.meta.model };
   const k = Math.max(1, Math.min(20, opts.k || 5));
+  const minScore = opts.minScore === undefined ? 0.15 : Number(opts.minScore);
   const { dim } = st.meta;
 
-  const cacheKey = st.meta.model + '\u0000' + q;
-  let qv = cachedQuery(cacheKey);
+  const resultKey = [st.meta.model, k, minScore, q].join('\u0000');
+  const cachedResult = resultCache.get(resultKey);
+  if (cachedResult) return cachedResult;
+
+  const vecKey = st.meta.model + '\u0000' + q;
+  let qv = queryCache.get(vecKey);
   if (!qv) {
-    const vecs = await embedTexts([q], { model: st.meta.model });
+    // 单飞：同一句查询并发到达时只打一次 embedding 上游
+    let p = _inflight.get(vecKey);
+    if (!p) {
+      p = embedTexts([q], { model: st.meta.model })
+        .finally(() => { _inflight.delete(vecKey); });
+      _inflight.set(vecKey, p);
+    }
+    const vecs = await p;
     qv = quantize(vecs[0]);
-    if (qv.length === dim) cacheQuery(cacheKey, qv);
+    if (qv.length === dim) queryCache.set(vecKey, qv);
   }
   if (qv.length !== dim) return { ok: false, reason: 'dim_mismatch', results: [] };
 
@@ -179,7 +176,7 @@ export async function searchKb(query, opts = {}) {
   }
 
   const results = top.reverse()
-    .filter((t) => t.score >= (opts.minScore === undefined ? 0.15 : opts.minScore))
+    .filter((t) => t.score >= minScore)
     .map((t) => {
       const id = ids[t.i];
       const p = st.passages.get(id) || { id };
@@ -197,5 +194,16 @@ export async function searchKb(query, opts = {}) {
     })
     .filter((r) => r.text);
 
-  return { ok: true, results, model: st.meta.model, count };
+  const out = { ok: true, results, model: st.meta.model, count };
+  resultCache.set(resultKey, out);
+  return out;
+}
+
+/** 测试辅助：清空索引状态与查询缓存 */
+export function resetKbState() {
+  _state = null;
+  _stateAt = 0;
+  queryCache.clear();
+  resultCache.clear();
+  _inflight.clear();
 }

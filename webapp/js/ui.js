@@ -1559,62 +1559,121 @@ const Cloud = {
     return s.replace(/(.{4})(?=.)/g, '$1-');
   },
   genRecovery() { return 'xj-' + this.rand(20); },
+  // 请求统一出口：带超时（避免网络卡死永久转圈）、502/503/504 与网络抖动自动重试一次、
+  // 401 自动续期；register/refresh 传 retry=false 不做自动重试（避免重复建号）。
   async req(path, opts, retry) {
+    opts = opts || {};
     const s = this.all();
     const headers = {};
     if (s && s.access) headers.authorization = 'Bearer ' + s.access;
     let body = opts.body;
     if (body) { headers['content-type'] = 'application/json'; body = JSON.stringify(body); }
-    let res, txt;
-    try {
-      res = await fetch(path, { method: opts.method || 'GET', headers, body, signal: opts.signal });
-      txt = await res.text();
-    } catch (e) { const err = new Error('网络连接失败，请检查网络后重试。'); err.status = 0; throw err; }
-    let j = null;
-    try { j = txt ? JSON.parse(txt) : null; } catch (e) { j = { raw: txt }; }
-    if (res.status === 401 && retry !== false && s && s.refresh) {
-      const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: s.refresh } }, false);
-      s.access = rj.access; s.refresh = rj.refresh; this.save(s);
-      return this.req(path, opts, false);
+    const method = opts.method || 'GET';
+    const isChat = path === '/v1/ai/chat';
+    const isKb = path === '/v1/kb/search';
+    const timeoutMs = opts.timeoutMs || (isChat ? 90000 : (isKb ? 25000 : 30000));
+    const maxAttempts = (retry === false) ? 1 : ((isChat || isKb || method === 'GET') ? 2 : 1);
+
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => { try { ac.abort(); } catch (e) {} }, timeoutMs);
+      const onOuterAbort = () => { try { ac.abort(); } catch (e) {} };
+      if (opts.signal) {
+        if (opts.signal.aborted) ac.abort();
+        else opts.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      let res, txt;
+      try {
+        res = await fetch(path, { method, headers, body, signal: ac.signal });
+        txt = await res.text();
+      } catch (e) {
+        clearTimeout(timer);
+        if (opts.signal) opts.signal.removeEventListener('abort', onOuterAbort);
+        const aborted = (e && e.name === 'AbortError') || (opts.signal && opts.signal.aborted);
+        const err = new Error(aborted ? '请求超时，请检查网络后重试。' : '网络连接失败，请检查网络后重试。');
+        err.status = 0; err.code = aborted ? 'timeout' : 'network';
+        if (attempt + 1 < maxAttempts && !(opts.signal && opts.signal.aborted)) {
+          lastErr = err;
+          await new Promise(r => setTimeout(r, 600));
+          continue;
+        }
+        throw err;
+      }
+      clearTimeout(timer);
+      if (opts.signal) opts.signal.removeEventListener('abort', onOuterAbort);
+      let j = null;
+      try { j = txt ? JSON.parse(txt) : null; } catch (e) { j = { raw: txt }; }
+      if (res.status === 401 && retry !== false && s && s.refresh) {
+        const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: s.refresh }, timeoutMs: 20000 }, false);
+        s.access = rj.access; s.refresh = rj.refresh; this.save(s);
+        return this.req(path, opts, false);
+      }
+      if (!res.ok) {
+        const code = j && j.error;
+        if (attempt + 1 < maxAttempts && [502, 503, 504].includes(res.status)) {
+          await new Promise(r => setTimeout(r, 600));
+          continue;
+        }
+        const msg = ({
+          daily_limit_reached: '今日额度已用完，明天再来。',
+          rate_limited: '提问太频繁了，请稍后再试。',
+          global_daily_limit_reached: '全站今日额度已用完，请明天再来。',
+          ai_not_configured: '站长尚未配置模型，AI 问答暂不可用。',
+          ai_no_video_model: '当前场景没有可用的模型，AI 问答暂不可用。',
+          ai_proxy_disabled: '云端 AI 暂未开启。',
+          upstream_timeout: '模型响应超时，请稍后重试。',
+          upstream_unreachable: '连不上模型服务，请稍后重试。',
+          upstream_unauthorized: '模型服务鉴权失败，请联系站长检查配置。',
+          upstream_not_found: '模型或接口不存在，请联系站长检查配置。',
+          upstream_rate_limited: '模型服务限流中，请稍后再试。',
+          upstream_error: '模型服务开小差了，请稍后重试。',
+          upstream_rejected: '模型服务拒绝了这次请求，请换个问法。',
+          upstream_bad_shape: '模型返回的格式不对，请稍后重试。',
+          upstream_empty: '模型这次没有给出内容，请换个问法再试一次。',
+          upstream_too_large: '这次内容超出模型长度限制，请精简后再试。',
+          quota_exceeded: '今日云端问答额度已用完，明天再来。',
+          logged_out: '云端会话已失效，请重新连接。',
+          ai_disabled: '云端 AI 暂未开启。'
+        })[code] || (res.status === 429 ? '请求过于频繁，请稍候再试。' :
+          res.status === 503 ? '云端 AI 暂未开启。' :
+          (res.status === 401 || res.status === 403) ? '云端会话已失效，请重新连接。' :
+          res.status >= 500 ? '云端服务异常，请稍后重试。' : '云端 AI 调用失败，请稍后重试。');
+        const err = new Error(msg); err.status = res.status; err.code = code; throw err;
+      }
+      return j;
     }
-    if (!res.ok) {
-      const code = j && j.error;
-      const msg = ({
-        daily_limit_reached: '今日额度已用完，明天再来。',
-        rate_limited: '提问太频繁了，请稍后再试。',
-        global_daily_limit_reached: '全站今日额度已用完，请明天再来。',
-        ai_not_configured: '站长尚未配置模型，AI 问答暂不可用。',
-        ai_no_video_model: '当前场景没有可用的模型，AI 问答暂不可用。',
-        ai_proxy_disabled: '云端 AI 暂未开启。',
-        upstream_timeout: '模型响应超时，请稍后重试。',
-        upstream_unreachable: '连不上模型服务，请稍后重试。',
-        upstream_unauthorized: '模型服务鉴权失败，请联系站长检查配置。',
-        upstream_not_found: '模型或接口不存在，请联系站长检查配置。',
-        upstream_rate_limited: '模型服务限流中，请稍后再试。',
-        upstream_error: '模型服务开小差了，请稍后重试。',
-        upstream_rejected: '模型服务拒绝了这次请求，请换个问法。',
-        upstream_bad_shape: '模型返回的格式不对，请稍后重试。',
-        upstream_empty: '模型这次没有给出内容，请换个问法再试一次。',
-        upstream_too_large: '这次内容超出模型长度限制，请精简后再试。',
-        quota_exceeded: '今日云端问答额度已用完，明天再来。',
-        logged_out: '云端会话已失效，请重新连接。',
-        ai_disabled: '云端 AI 暂未开启。'
-      })[code] || (res.status === 429 ? '请求过于频繁，请稍候再试。' :
-        res.status === 503 ? '云端 AI 暂未开启。' :
-        (res.status === 401 || res.status === 403) ? '云端会话已失效，请重新连接。' :
-        res.status >= 500 ? '云端服务异常，请稍后重试。' : '云端 AI 调用失败，请稍后重试。');
-      const err = new Error(msg); err.status = res.status; err.code = code; throw err;
-    }
-    return j;
+    throw lastErr || new Error('网络连接失败，请检查网络后重试。');
+  },
+  // 应用启动时预热一次云端（Render 免费实例冷启动需要 20–60 秒）：
+  // 提前唤醒后，用户第一次点 AI 问答不必等冷启动。
+  warmup() {
+    if (this._warm) return;
+    this._warm = true;
+    try { fetch('/v1/kb/status', { method: 'GET', cache: 'no-store' }).catch(() => {}); } catch (e) {}
   },
   async ensure() {
     const s = this.all();
     if (s && s.access) return { s, registered: false };
-    const token = this.genToken(), recovery = this.genRecovery();
-    const j = await this.req('/v1/auth/register', { method: 'POST', body: { token, recovery, deviceName: 'web' } }, false);
-    const saved = { token, recovery, access: j.access, refresh: j.refresh, userId: j.userId, at: Date.now() };
-    this.save(saved);
-    return { s: saved, registered: true };
+    // 单飞：页面刚打开时可能同时发起多条 AI 请求，不能各自注册出一个新账号
+    if (this._ensuring) return this._ensuring;
+    this._ensuring = (async () => {
+      const cur = this.all();
+      if (cur && cur.refresh) {
+        try {
+          const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: cur.refresh }, timeoutMs: 20000 }, false);
+          const saved = Object.assign({}, cur, { access: rj.access, refresh: rj.refresh });
+          this.save(saved);
+          return { s: saved, registered: false };
+        } catch (e) { /* 续期失败则重新注册 */ }
+      }
+      const token = this.genToken(), recovery = this.genRecovery();
+      const j = await this.req('/v1/auth/register', { method: 'POST', body: { token, recovery, deviceName: 'web' }, timeoutMs: 20000 }, false);
+      const saved = { token, recovery, access: j.access, refresh: j.refresh, userId: j.userId, at: Date.now() };
+      this.save(saved);
+      return { s: saved, registered: true };
+    })().finally(() => { this._ensuring = null; });
+    return this._ensuring;
   }
 };
 // engines/classics.js 的 searchVector 走 window.Cloud 才能带上鉴权；不挂载就退化成裸 fetch，
@@ -2738,8 +2797,24 @@ function paintClassicsBody() {
       }
       try {
         const vec = await ClassicLibrary.searchVector(q, { k: 20 });
-        if (vec && vec.length) paint(vec, true);
+        if (vec && vec.length) { paint(vec, true); return; }
       } catch (e) { /* 向量检索失败不阻塞关键词结果 */ }
+      // 向量不可用（未配 Key / 熔断 / 超时）时明确说明，仍保留上面的关键词结果
+      if (clsState.q === q && typeof ClassicLibrary.vectorUnavailableReason === 'function') {
+        const why = ClassicLibrary.vectorUnavailableReason();
+        if (why && why !== 'empty') {
+          const map = {
+            embed_not_configured: '服务端未配置向量检索',
+            embed_circuit_open: '向量服务临时不可用',
+            kb_unavailable: '向量服务临时不可用',
+            kb_timeout: '向量服务响应超时',
+            logged_out: '云端会话已失效'
+          };
+          const reasonText = map[why] || (String(why).startsWith('http_') || /^embed_/.test(String(why)) ? '向量服务临时不可用' : '');
+          if (reasonText) body.insertAdjacentHTML('afterbegin',
+            '<div class="p-cite" style="margin-bottom:10px">当前仅关键词检索 · 语义检索暂不可用（' + esc(reasonText) + '）</div>');
+        }
+      }
     })();
     return;
   }
@@ -3523,6 +3598,7 @@ if (settings.railHidden || isNarrow()) app.classList.add('rail-hidden');
 syncInert();
 renderRecent();
 tickClock();
+Cloud.warmup();
 route();
 
 })();

@@ -521,7 +521,9 @@
       // 代理可用性判断阶段的本地原因（未打到服务端）
       logged_out:'云端 AI 需要登录云同步账号后才能使用。',
       no_cloud:'当前环境不支持云端 AI，请填写自己的 API Key。',
-      unreachable:'云端服务暂时连不上，请稍后重试，或填写自己的 API Key。'
+      unreachable:'云端服务暂时连不上，请稍后重试，或填写自己的 API Key。',
+      timeout:'云端响应超时，请稍后重试；如持续超时可改用自己填写的 API Key。',
+      network:'网络连接失败，请检查网络后重试。'
     };
     if(M[code])return M[code];
     if(status===429)return '云端请求过于频繁，请稍候再试。';

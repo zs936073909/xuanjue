@@ -193,8 +193,29 @@
       body = JSON.stringify(body);
     }
 
-    const r = await global.fetch(url, { method: opts.method || 'GET', headers: headers, body: body, signal: opts.signal });
-    const text = await r.text();
+    // 默认 30s 超时：调用方自带 signal（如 AI 对话的 60/240s 计时器）时尊重其节奏，
+    // 其余同步/注册/配额请求不能被网络卡死永久挂起。
+    const timeoutMs = opts.timeoutMs || (opts.signal ? 0 : 30000);
+    let timer = null;
+    let ac = null;
+    let sig = opts.signal || null;
+    if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+      ac = new AbortController();
+      sig = ac.signal;
+      timer = setTimeout(() => { try { ac.abort(); } catch (e) {} }, timeoutMs);
+    }
+    let r, text;
+    try {
+      r = await global.fetch(url, { method: opts.method || 'GET', headers: headers, body: body, signal: sig });
+      text = await r.text();
+    } catch (e) {
+      const err = new Error((e && e.name === 'AbortError') ? '请求超时，请检查网络后重试。' : '网络连接失败，请检查网络后重试。');
+      err.status = 0;
+      err.body = { error: (e && e.name === 'AbortError') ? 'timeout' : 'network' };
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch (e) { json = { raw: text }; }
 
@@ -582,12 +603,24 @@
     return 'ready';
   }
 
+  // 预热云端（Render 免费实例冷启动需 20–60 秒）：启动时先唤醒，首次 AI 提问不必等冷启动。
+  let _warmed = false;
+  function warmup() {
+    if (_warmed || !fetchOk()) return;
+    _warmed = true;
+    try {
+      const base = state.server || getServer() || '';
+      global.fetch(base + '/v1/kb/status', { method: 'GET', cache: 'no-store' }).catch(() => {});
+    } catch (e) { /* 预热失败不影响主流程 */ }
+  }
+
   // 启动：恢复会话。返回 idle | ready
   async function init() {
     // 关键顺序：先把 state.server 置成「用户填的地址 或 同源默认」，再尝试恢复会话。
     // 若顺序反了（先 loadSession），loadSession 里的 refresh() 会用到旧 server 或空 server。
     setServer(getServer());
     state.deviceName = deviceName();
+    warmup();
     if (!isLoggedIn()) return status();
     await loadSession();
     hookStore();
@@ -626,6 +659,7 @@
     chatTombs, tombChat, untombChat, clearChatTombs, readableSyncError,
     isReady, isLoggedIn,
     cryptoOk, fetchOk,
+    warmup,
     req
   };
   global.Cloud = Cloud;

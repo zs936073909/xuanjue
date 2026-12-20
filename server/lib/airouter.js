@@ -101,19 +101,36 @@ function rotate(list) {
  * 只会换来一句「不支持」，不如直接告诉用户池子里没有能看视频的模型。
  * @returns {Promise<Array<{tier,providerSlug,protocol,baseUrl,model,modelId,keyId,apiKey}>>}
  */
+// 上一次成功读到的模型池行（仅密文/配置，不含解密后的明文 Key）。
+// 数据库偶发超时或 Neon 冷启动失败时，用这份快照继续提供候选，避免 AI 对话因 DB 抖动直接 500；
+// 快照里的 Key 仍是密文，每次请求都会重新解密，不会在内存里长期保留明文。
+let _lastPoolRows = null;
+
+async function loadPoolRows() {
+  try {
+    const r = await q(
+      `select m.id as model_id, m.model, m.tier, m.priority, k.status as key_status,
+              p.slug, p.name as provider_name, p.protocol, p.base_url,
+              k.id as key_id, k.key_cipher, k.key_nonce, k.key_tag, k.key_plain
+       from ai_models m
+       join ai_providers p on p.id = m.provider_id
+       join ai_keys k on k.provider_id = p.id and k.status in ('active','suspect')
+       where m.enabled and p.enabled
+       order by m.priority asc, k.created_at asc`
+    );
+    _lastPoolRows = r.rows;
+    return r.rows;
+  } catch (err) {
+    if (_lastPoolRows) return _lastPoolRows;
+    throw err;
+  }
+}
+
 export async function buildCandidates(tier, opts) {
   const want = ADJACENT[tier] || ADJACENT.mid;
-  const r = await q(
-    `select m.id as model_id, m.model, m.tier, m.priority, k.status as key_status,
-            p.slug, p.name as provider_name, p.protocol, p.base_url,
-            k.id as key_id, k.key_cipher, k.key_nonce, k.key_tag, k.key_plain
-     from ai_models m
-     join ai_providers p on p.id = m.provider_id
-     join ai_keys k on k.provider_id = p.id and k.status in ('active','suspect')
-     where m.enabled and p.enabled
-     order by m.priority asc, k.created_at asc`
-  );
-  if (!r.rowCount) return [];
+  const rowsAll = await loadPoolRows();
+  if (!rowsAll.length) return [];
+  const r = { rowCount: rowsAll.length, rows: rowsAll };
 
   // 只用 active 的 Key。但一把 active 的都不剩时（全池被熔断），把 suspect 的捡回来当最后兜底：
   // 否则上游抽风 → Key 全被撤 → 池子空了 → 用户看到「没配置 AI」，而真相是「上游在报错」。

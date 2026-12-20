@@ -74,6 +74,11 @@ export function noteGlobalDailyUse(n = 1) {
   globalCache = { at: Date.now(), total: (globalCache.total || 0) + n };
 }
 
+/** 本次请求最终失败（用户没拿到回答）：把刚占用的全站计数退回，避免白扣额度 */
+export function refundGlobalDailyUse(n = 1) {
+  globalCache = { at: Date.now(), total: Math.max(0, (globalCache.total || 0) - n) };
+}
+
 /** 取今日 UTC 日期字符串（与库表 default current_date 同基准，纯内存计算不依赖 DB） */
 export function todayUTC() {
   return new Date().toISOString().slice(0, 10);

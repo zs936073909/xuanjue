@@ -112,6 +112,33 @@ nav('settings');
 await sleep(250);
 ok('设置页渲染', !!d.getElementById('btnWipe') && !!d.getElementById('btnImport'));
 
+// 7) 云请求稳定性：503 自动重试一次；并发 ensure 只注册一次
+const origFetch = w.fetch;
+let retryCalls = 0;
+w.fetch = async () => {
+  retryCalls++;
+  if (retryCalls === 1) {
+    return { status: 503, ok: false, text: async () => JSON.stringify({ error: 'ai_proxy_disabled' }) };
+  }
+  return { status: 200, ok: true, text: async () => JSON.stringify({ ok: true, results: [] }) };
+};
+const rj = await w.Cloud.req('/v1/kb/search', { method: 'POST', body: { query: 'x' } });
+ok('云请求 503 自动重试成功', retryCalls === 2 && rj && rj.ok === true);
+
+w.localStorage.removeItem('xj_web_cloud');
+let regCalls = 0;
+w.fetch = async (path) => {
+  if (path === '/v1/auth/register') {
+    regCalls++;
+    await new Promise(r => setTimeout(r, 50));
+    return { status: 200, ok: true, text: async () => JSON.stringify({ access: 'a1', refresh: 'r1', userId: 'u1' }) };
+  }
+  return { status: 200, ok: true, text: async () => '{}' };
+};
+const [e1, e2] = await Promise.all([w.Cloud.ensure(), w.Cloud.ensure()]);
+ok('并发 ensure 只注册一次', regCalls === 1 && e1.s.access === 'a1' && e2.s.access === 'a1');
+w.fetch = origFetch;
+
 console.log('\n=========================');
 console.log('桌面端 DOM 测试 通过:', pass, '失败:', fail);
 console.log('控制台/错误数:', errors.length);

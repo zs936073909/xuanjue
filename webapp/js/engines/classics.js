@@ -591,7 +591,7 @@
     } catch (e) {
       // 未登录/401 之外的服务端或网络错误：记录原因后回退本地检索，绝不向外抛
       _vectorReason = (e && e.status === 401) ? 'logged_out'
-        : ((e && e.body && e.body.error) || (e && e.message) || 'error');
+        : ((e && e.code) || (e && e.body && e.body.error) || (e && e.message) || 'error');
       return null;
     }
   }

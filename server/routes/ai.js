@@ -24,7 +24,8 @@ import { q } from '../lib/db.js';
 import { getEnv } from '../lib/env.js';
 import { encryptKey, decryptKey, keyHint } from '../lib/aikey.js';
 import { parseSiteKey, resolveCredential, redactSpec } from '../lib/sitekey.js';
-import { ratePerMinute, globalDailyUsed, noteGlobalDailyUse } from '../lib/ailimit.js';
+import { ratePerMinute, globalDailyUsed, noteGlobalDailyUse, refundGlobalDailyUse } from '../lib/ailimit.js';
+import { sleep, backoffDelay } from '../lib/resilience.js';
 import {
   estimateTier,
   buildCandidates,
@@ -57,13 +58,34 @@ const SITE_KEY = parseSiteKey(env.AI_SITE_KEY);
 const AI_DAILY_LIMIT_DEFAULT = env.AI_DAILY_LIMIT;
 const AI_RATE_PER_MIN_DEFAULT = env.AI_RATE_PER_MINUTE;
 
-// 服务端转发超时：比客户端默认 60s 长，长回答（典籍 RAG + 长盘面）需要更多时间
-const UPSTREAM_TIMEOUT_MS = 90_000;
-// 视频理解超时：上游要先下载 + 审核 + 抽帧，再推理，比纯文本慢一个量级。
-// 沿用 90s 的话，用户会在模型还在算的时候收到超时，体验上就是「这功能坏了」。
-const UPSTREAM_TIMEOUT_VIDEO_MS = 240_000;
+// 单次出站超时（覆盖到读完响应体，不只是拿到响应头）与整次请求总预算。
+// 总预算必须小于反向代理/客户端超时，否则用户会看到「转圈很久然后直接失败」；
+// 预算内优先跨厂商切换，只有一个候选时才对网络类故障做一次退避重试。
+const UPSTREAM_TIMEOUT_MS = Number(process.env.AI_UPSTREAM_TIMEOUT_MS) || 60_000;
+const UPSTREAM_TIMEOUT_VIDEO_MS = Number(process.env.AI_UPSTREAM_TIMEOUT_VIDEO_MS) || 180_000;
+const TOTAL_BUDGET_MS = Number(process.env.AI_TOTAL_BUDGET_MS) || 70_000;
+const TOTAL_BUDGET_VIDEO_MS = Number(process.env.AI_TOTAL_BUDGET_VIDEO_MS) || 220_000;
 // 出站响应体上限，防上游返回异常大的内容把服务端内存吃满
 const UPSTREAM_MAX_BYTES = 2 * 1024 * 1024;
+
+// 模型级短期冷却：某模型返回 404（模型名/路径过期）后 5 分钟内排到候选末尾，
+// 避免每次提问都先撞一遍已经失效的模型；过期后自动恢复探测。
+const MODEL_COOLDOWN_MS = Number(process.env.AI_MODEL_COOLDOWN_MS) || 5 * 60 * 1000;
+const _modelCooldown = new Map();
+function modelKey(c) { return String(c.baseUrl || '') + '|' + String(c.model || ''); }
+function isModelCooling(c) {
+  const until = _modelCooldown.get(modelKey(c));
+  if (!until) return false;
+  if (until <= Date.now()) { _modelCooldown.delete(modelKey(c)); return false; }
+  return true;
+}
+function coolModel(c) {
+  if (_modelCooldown.size > 500) {
+    const now = Date.now();
+    for (const [k, v] of _modelCooldown) if (v <= now) _modelCooldown.delete(k);
+  }
+  _modelCooldown.set(modelKey(c), Date.now() + MODEL_COOLDOWN_MS);
+}
 
 // 服务端强制的系统提示：永远排在最前面，客户端的 system 只能追加在它后面。
 // 为什么必须由服务端兜底：这条链路花的是站长的钱、对外代表站点立场，而客户端传来的
@@ -274,67 +296,77 @@ export async function registerAI(app) {
     const charsIn = clientMessages.reduce((n, m) => n + contentText(m.content).length, 0);
     let lastError = null;
 
-    for (let i = 0; i < attempts.length && i < maxAttempts(); i++) {
-      const cred = attempts[i];
-      const started = Date.now();
-      const up = buildUpstream(cred, messages, temperature, maxTokens);
-      if (up.skip) {
-        // 这家接不住这次的消息（如 Anthropic 协议不支持视频）→ 顺移到下一个候选
-        lastError = { status: 502, error: up.skip };
-        await logRouting({
-          userId: req.userId,
-          tier,
-          scene: sceneName,
-          providerSlug: cred.providerSlug,
-          model: cred.model,
-          keyId: cred.keyId,
-          status: up.skip,
-          latencyMs: Date.now() - started,
-          charsIn
-        });
-        continue;
-      }
-      const { url, headers, body } = up;
+    // 健康的候选排前面，冷却中的模型放最后（全部冷却时仍会尝试，避免永久卡死）
+    const ordered = attempts.filter(a => !isModelCooling(a)).concat(attempts.filter(a => isModelCooling(a)));
+    const deadline = Date.now() + (wantVideo ? TOTAL_BUDGET_VIDEO_MS : TOTAL_BUDGET_MS);
+    const perAttemptBase = wantVideo ? UPSTREAM_TIMEOUT_VIDEO_MS : UPSTREAM_TIMEOUT_MS;
+    // 只有一个候选时才在同一模型上重试一次（网络抖动/5xx）；多候选时优先换厂商，更快也省额度
+    const maxTriesPerCandidate = ordered.length === 1 ? 2 : 1;
+    let fatal = false;
 
-      let res;
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), wantVideo ? UPSTREAM_TIMEOUT_VIDEO_MS : UPSTREAM_TIMEOUT_MS);
-      try {
-        res = await fetch(url, { method: 'POST', headers, body, signal: ac.signal });
-      } catch (e) {
-        clearTimeout(timer);
-        if (e && e.name === 'AbortError') {
-          lastError = { status: 504, error: 'upstream_timeout', log: 'timeout' };
-        } else {
-          lastError = { status: 502, error: 'upstream_unreachable', log: 'unreachable' };
+    for (let i = 0; i < ordered.length && i < maxAttempts() && !fatal; i++) {
+      const cred = ordered[i];
+      for (let tryIdx = 0; tryIdx < maxTriesPerCandidate; tryIdx++) {
+        const remaining = deadline - Date.now();
+        if (remaining < 1200) { fatal = true; break; }
+        const started = Date.now();
+        const timeoutMs = Math.min(perAttemptBase, remaining);
+        const out = await runUpstreamAttempt(cred, messages, temperature, maxTokens, timeoutMs);
+
+        if (out.kind === 'skip') {
+          // 这家接不住这次的消息（如 Anthropic 协议不支持视频）→ 顺移到下一个候选
+          lastError = { status: 502, error: out.skip };
+          await logRouting({
+            userId: req.userId,
+            tier,
+            scene: sceneName,
+            providerSlug: cred.providerSlug,
+            model: cred.model,
+            keyId: cred.keyId,
+            status: out.skip,
+            latencyMs: Date.now() - started,
+            charsIn
+          });
+          break;
         }
-        // 网络层失败：这把 Key/这家厂商可能挂了，换下一个候选
-        if (cred.keyId) await markKeyResult(cred.keyId, false);
-        await logRouting({
-          userId: req.userId,
-          tier,
-          scene: sceneName,
-          providerSlug: cred.providerSlug,
-          model: cred.model,
-          keyId: cred.keyId,
-          status: lastError.log,
-          latencyMs: Date.now() - started,
-          charsIn
-        });
-        continue;
-      }
-      clearTimeout(timer);
 
-      if (!res.ok) {
-        // 只在服务端日志留状态码与协议，不留上游响应体（可能含 Key 回显或错误详情）
-        req.log.warn({ status: res.status, protocol: cred.protocol }, 'ai upstream error');
-        // 错误响应体不读也要显式取消：否则这条上游连接会挂到 GC，池子很快被占满
-        try { await res.body?.cancel(); } catch { /* 已关闭 */ }
-        const cls = classifyUpstream(res.status);
+        if (out.kind === 'ok') {
+          if (cred.keyId) await markKeyResult(cred.keyId, true);
+          _modelCooldown.delete(modelKey(cred));
+          await logRouting({
+            userId: req.userId,
+            tier,
+            scene: sceneName,
+            providerSlug: cred.providerSlug,
+            model: cred.model,
+            keyId: cred.keyId,
+            status: 'ok',
+            latencyMs: Date.now() - started,
+            charsIn,
+            charsOut: out.content.length
+          });
+          await audit(req.userId, 'ai_chat', req);
+          return reply.send({
+            content: out.content,
+            used,
+            remaining: Math.max(0, limits.daily - used),
+            source: cred.source,
+            tier,
+            scene: sceneName,
+            model: cred.model,
+            provider: cred.providerSlug || null
+          });
+        }
+
+        // 失败路径：只在服务端日志留状态码与协议，不留上游响应体
+        if (out.httpStatus) {
+          req.log.warn({ status: out.httpStatus, protocol: cred.protocol }, 'ai upstream error');
+        }
         // 熔断记账看错误归类：401/403 是 Key 本身坏了；404 是模型名/路径错、429 是限流，
         // 都不算 Key 的锅 —— 否则改一次模型名就把好 Key 打成 suspect，永远调不通。
-        // 5xx 记一笔：这条链路连续出错就先把它撤下来，别让每次提问都先撞同一口井。
-        if (cred.keyId && cls.keyBad) await markKeyResult(cred.keyId, false);
+        if (cred.keyId && out.keyBad) await markKeyResult(cred.keyId, false);
+        if (out.modelBad) coolModel(cred);
+        lastError = { status: out.status, error: out.error };
         await logRouting({
           userId: req.userId,
           tier,
@@ -342,67 +374,29 @@ export async function registerAI(app) {
           providerSlug: cred.providerSlug,
           model: cred.model,
           keyId: cred.keyId,
-          status: cls.status,
+          status: out.log,
           latencyMs: Date.now() - started,
           charsIn
         });
-        const code = mapUpstreamError(res.status);
-        lastError = { status: code.status, error: code.error };
-        if (cls.retry) continue; // 换厂商/换模型/换 Key 再试
-        break; // 请求本身不合法，换谁都一样
-      }
 
-      let text;
-      try {
-        text = await readUpstreamText(res);
-      } catch {
-        lastError = { status: 502, error: 'upstream_too_large' };
-        continue;
+        if (out.retrySame && tryIdx + 1 < maxTriesPerCandidate && deadline - Date.now() > 1500) {
+          try { await sleep(backoffDelay(tryIdx, 200, 800), null); } catch { /* 忽略 */ }
+          continue;
+        }
+        if (!out.retry) fatal = true; // 请求本身不合法，换谁都一样
+        break;
       }
-      let content;
-      try {
-        content = extractContent(JSON.parse(text), cred.protocol);
-      } catch {
-        lastError = { status: 502, error: 'upstream_bad_shape' };
-        continue;
-      }
-      if (!content) {
-        lastError = { status: 502, error: 'upstream_empty' };
-        continue;
-      }
-
-      if (cred.keyId) await markKeyResult(cred.keyId, true);
-      await logRouting({
-        userId: req.userId,
-        tier,
-        scene: sceneName,
-        providerSlug: cred.providerSlug,
-        model: cred.model,
-        keyId: cred.keyId,
-        status: 'ok',
-        latencyMs: Date.now() - started,
-        charsIn,
-        charsOut: content.length
-      });
-      await audit(req.userId, 'ai_chat', req);
-      return reply.send({
-        content,
-        used,
-        remaining: Math.max(0, limits.daily - used),
-        source: cred.source,
-        tier,
-        scene: sceneName,
-        model: cred.model,
-        provider: cred.providerSlug || null
-      });
     }
 
-    // 所有候选都试完了仍失败：把最后一次的归类错误报出去
+    // 所有候选都试完了仍失败：退回本次占用的每日次数，避免用户白扣额度
+    await refundUsage(req.userId);
+    const usedAfter = Math.max(0, used - 1);
     const fin = lastError || { status: 502, error: 'upstream_error' };
+    if (fin.status === 502 || fin.status === 503 || fin.status === 504) reply.header('retry-after', '2');
     return reply.code(fin.status).send({
       error: fin.error,
-      used,
-      remaining: Math.max(0, limits.daily - used)
+      used: usedAfter,
+      remaining: Math.max(0, limits.daily - usedAfter)
     });
   });
 }
@@ -412,12 +406,29 @@ export async function registerAI(app) {
  * 覆盖值允许为 null = 「用全局」，所以用 ?? 而不是 ||。
  */
 async function userLimits(userId) {
-  const r = await q('select ai_daily_limit, ai_rate_per_min from users where id=$1', [userId]);
-  const row = r.rows[0] || {};
-  return {
-    daily: row.ai_daily_limit ?? AI_DAILY_LIMIT_DEFAULT,
-    perMin: row.ai_rate_per_min ?? AI_RATE_PER_MIN_DEFAULT
-  };
+  try {
+    const r = await q('select ai_daily_limit, ai_rate_per_min from users where id=$1', [userId]);
+    const row = r.rows[0] || {};
+    return {
+      daily: row.ai_daily_limit ?? AI_DAILY_LIMIT_DEFAULT,
+      perMin: row.ai_rate_per_min ?? AI_RATE_PER_MIN_DEFAULT
+    };
+  } catch (err) {
+    // 数据库抖动时退回全局默认限额，不让「读不到个人限额」变成整个 AI 不可用
+    return { daily: AI_DAILY_LIMIT_DEFAULT, perMin: AI_RATE_PER_MIN_DEFAULT };
+  }
+}
+
+/** 本次请求最终失败（用户没拿到回答）→ 退回刚占用的每日次数 */
+async function refundUsage(userId) {
+  try {
+    await q(
+      `update ai_usage set count = greatest(count - 1, 0)
+       where user_id=$1 and day=current_date`,
+      [userId]
+    );
+  } catch (err) { /* 退回失败不影响错误响应 */ }
+  refundGlobalDailyUse();
 }
 
 /** 模型池为空时的兜底凭证：env 站长 Key 优先，其次用户自存 Key */
@@ -425,25 +436,95 @@ async function resolveFallbackCredential(userId) {
   const site = resolveCredential(SITE_KEY, null, null);
   if (site) return { ...site, keyId: null, providerSlug: null };
 
-  const cfgR = await q(
-    `select protocol, base_url, model, key_cipher, key_nonce, key_tag
-     from ai_proxy_config where user_id=$1`,
-    [userId]
-  );
-  if (!cfgR.rowCount) return null;
-  const row = cfgR.rows[0];
-  const apiKey = decryptKey(row.key_cipher, row.key_nonce, row.key_tag);
-  // 解不开说明主密钥被换过或行被外部改动，该配置视为不可用
-  if (!apiKey) return null;
-  return {
-    source: 'user',
-    protocol: row.protocol,
-    baseUrl: row.base_url,
-    model: row.model,
-    apiKey,
-    keyId: null,
-    providerSlug: null
-  };
+  try {
+    const cfgR = await q(
+      `select protocol, base_url, model, key_cipher, key_nonce, key_tag
+       from ai_proxy_config where user_id=$1`,
+      [userId]
+    );
+    if (!cfgR.rowCount) return null;
+    const row = cfgR.rows[0];
+    const apiKey = decryptKey(row.key_cipher, row.key_nonce, row.key_tag);
+    // 解不开说明主密钥被换过或行被外部改动，该配置视为不可用
+    if (!apiKey) return null;
+    return {
+      source: 'user',
+      protocol: row.protocol,
+      baseUrl: row.base_url,
+      model: row.model,
+      apiKey,
+      keyId: null,
+      providerSlug: null
+    };
+  } catch (err) {
+    // 读取用户自带配置失败时按「未配置」处理，让上层走模型池或明确报错，而不是 500
+    return null;
+  }
+}
+
+/**
+ * 执行一次上游尝试（含读完响应体），统一返回可判定的结果对象。
+ * 超时计时器覆盖 fetch + 读 body 全程：旧实现拿到响应头就 clearTimeout，
+ * 上游「回了头但卡在正文」时会无限挂起，正是之前体感不稳定的来源之一。
+ */
+async function runUpstreamAttempt(cred, messages, temperature, maxTokens, timeoutMs) {
+  const up = buildUpstream(cred, messages, temperature, maxTokens);
+  if (up.skip) return { kind: 'skip', skip: up.skip };
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    let res;
+    try {
+      res = await fetch(up.url, { method: 'POST', headers: up.headers, body: up.body, signal: ac.signal });
+    } catch (e) {
+      if (ac.signal.aborted || (e && e.name === 'AbortError')) {
+        return { kind: 'fail', status: 504, error: 'upstream_timeout', log: 'timeout', retry: true, retrySame: true, keyBad: true };
+      }
+      return { kind: 'fail', status: 502, error: 'upstream_unreachable', log: 'unreachable', retry: true, retrySame: true, keyBad: true };
+    }
+
+    if (!res.ok) {
+      // 错误响应体不读也要显式取消：否则这条上游连接会挂到 GC，池子很快被占满
+      try { await res.body?.cancel(); } catch { /* 已关闭 */ }
+      const cls = classifyUpstream(res.status);
+      const code = mapUpstreamError(res.status);
+      return {
+        kind: 'fail',
+        status: code.status,
+        error: code.error,
+        log: cls.status,
+        httpStatus: res.status,
+        retry: cls.retry,
+        retrySame: res.status === 429 || res.status >= 500,
+        keyBad: cls.keyBad,
+        modelBad: res.status === 404
+      };
+    }
+
+    let text;
+    try {
+      text = await readUpstreamText(res);
+    } catch (e) {
+      if (ac.signal.aborted) {
+        return { kind: 'fail', status: 504, error: 'upstream_timeout', log: 'timeout', retry: true, retrySame: true, keyBad: true };
+      }
+      return { kind: 'fail', status: 502, error: 'upstream_too_large', log: 'too_large', retry: true, retrySame: false, keyBad: false };
+    }
+
+    let content;
+    try {
+      content = extractContent(JSON.parse(text), cred.protocol);
+    } catch (e) {
+      return { kind: 'fail', status: 502, error: 'upstream_bad_shape', log: 'bad_shape', retry: true, retrySame: true, keyBad: false };
+    }
+    if (!content) {
+      return { kind: 'fail', status: 502, error: 'upstream_empty', log: 'empty', retry: true, retrySame: true, keyBad: false };
+    }
+    return { kind: 'ok', content };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------- 上游请求构造 ----------
