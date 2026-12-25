@@ -1,0 +1,422 @@
+[
+  {
+    "group": "desktop",
+    "file": "desktop/01-home-top.png",
+    "title": "首页首屏 · 问事输入与法门入口",
+    "desc": "左侧常驻导航（问事/命盘/合婚/典籍/复盘/重要日期/设置 + 最近问事）＋中间阅读台：此刻天时、问事输入框、问题类型胶囊、展开问题卡入口。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/02-home-askcard-open.png",
+    "title": "首页 · 展开问题卡与模糊改写提示",
+    "desc": "点「展开问题卡」后渐进披露 5 个字段（选择/期限/可控/担心/未核实）；输入框下方实时给出话题提醒或改写建议，不阻断起课。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/03-home-bottom.png",
+    "title": "首页下半部 · 近期问事、此刻天时与法门解读",
+    "desc": "首页下方包含近期问事列表、此刻天时多法门速览卡（大六壬/梅花/小六壬/六爻/塔罗/奇门）与法门解读区。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/04-case-detail-top.png",
+    "title": "案例详情首屏 · 问题卡、盘面断语与判断行动",
+    "desc": "起课后落地页：白话倾向与断语优先，可展开问题卡、填写「我的判断 / 行动 / 信号 / 复盘日期」，底部提供 AI 追问、复盘、复制摘要。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/05-case-detail-methods.png",
+    "title": "案例详情中段 · 行动信号与其他法门对照",
+    "desc": "展示宜做/不宜做、观察信号，以及底部其他法门（梅花/六爻/塔罗/奇门等）切换胶囊与 AI 问事区。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/06-case-board-drawer.png",
+    "title": "右侧盘面抽屉滑入（大六壬天地盘 / 四课三传）",
+    "desc": "点击「展开完整盘面」后右侧抽屉按需滑入，显示专业盘面细节，不打断中间阅读台。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/07-case-method-switch.png",
+    "title": "案例详情 · 切换其他法门（实时重排）",
+    "desc": "在案例详情底部切换不同术数法门（如梅花易数），保留原始问题与起课时间重新计算。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/08-review-modal.png",
+    "title": "复盘弹窗 · 不查“准不准”，只问三件事",
+    "desc": "复盘只问：事情实际走向、盘面依据有没有帮上忙、你是否按判断行动了，外加一段只给自己看的备注。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/09-ming-form.png",
+    "title": "命盘页 · 生辰信息录入表单",
+    "desc": "未录入生辰或点「修改生辰」时的表单：性别、公历出生日期时间、时辰未知开关、真太阳时校正与出生城市。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/10-ming-bazi.png",
+    "title": "命盘页 · 四柱八字与喜用神（左侧）＋命盘问对（右侧）",
+    "desc": "命盘为左右双栏布局：左栏四柱八字、日主强弱、喜用五行、大运流年；右栏固定「命盘问对」AI 对话面板（含欢迎语、推荐问题、输入框与云令牌状态）。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/11-ming-dayun-shensha.png",
+    "title": "命盘页 · 大运流年、格局与神煞",
+    "desc": "八字下方的大运横滑卡片（当前大运高亮 + 当前流年/流月标签）与格局、神煞、刑冲合害、胎元命宫身宫面板。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/12-ming-ziwei.png",
+    "title": "命盘页 · 紫微斗数十二宫盘",
+    "desc": "紫微斗数懒加载完成后的十二宫命盘（宫位、主星亮度、生年四化、命宫/身宫/大限/流年标记）。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/13-ming-chat-input.png",
+    "title": "命盘页 · 命盘问对输入状态",
+    "desc": "右侧 AI 问对面板聚焦输入问题时：上方为命盘摘要欢迎气泡，中部为快捷提问胶囊，底部为 Enter 发送输入框与免责声明。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/14-hehun-form.png",
+    "title": "合婚页 · 双方生辰表单与法门选择",
+    "desc": "合婚页分左右双人卡片（甲方/乙方：性别、出生时间、真太阳时与城市），下方起盘时间与叠加实时盘法门，点「生成合婚分析」才计算，不自动调 AI。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/15-hehun-result-top.png",
+    "title": "合婚结果 · 综合分值与五维评分",
+    "desc": "合婚结果首屏：综合参考分与等级、置信度提示、五维加权条形图（年命纳音 / 生肖 / 日主十神 / 夫妻宫 / 夫星妻星）。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/16-hehun-result-lower.png",
+    "title": "合婚结果下半部 · 优势/留意点、时机、建议与 AI 解读入口",
+    "desc": "在阅读台内滚动到底部：关系优势与需要留意、当下时机参考、可执行建议列表，以及由用户手动点击触发的 AI 合婚解读卡（不自动把命盘发云端）。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/17-classics-index.png",
+    "title": "典籍页 · 书目索引与分类筛选",
+    "desc": "典籍库首页：顶部搜索框、分类胶囊（大六壬 / 紫微 / 易学 / 命理等）、书目行列表（书名、简介、段落数）。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/18-classics-reading.png",
+    "title": "典籍页 · 单本阅读模式",
+    "desc": "点击书目进入单本阅读：顶部「← 返回书目」，下方为原文段落列表。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/19-classics-search.png",
+    "title": "典籍页 · 全文关键词检索结果",
+    "desc": "输入关键词（如「青龙」）约 220ms 防抖后展示跨书命中段落，点击可查看上下文。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/20-history-review.png",
+    "title": "复盘页 · 按状态/类型筛选的问事档案",
+    "desc": "复盘页顶部统计概览与筛选栏（关键词、状态、问题类型），下方按「该复盘了 / 等待到期 / 已完成复盘」分组展示案例。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/21-important-list.png",
+    "title": "重要日期页 · 列表与倒计时",
+    "desc": "重要日期页：显示农历/公历换算后的倒数天数徽章、备注与每年重复标记，右上角「+ 添加」按钮。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/22-important-modal.png",
+    "title": "重要日期弹窗 · 新增表单（勾选农历）",
+    "desc": "添加弹窗：名称、日期（公历或农历文本格式）、备注、农历/闰月/每年重复复选框与格式说明。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/23-settings-top.png",
+    "title": "设置页 · 排路口径与主题偏好",
+    "desc": "设置页上半部：大六壬贵人/涉害/月将口径、塔罗正逆位、深色模式开关等本机偏好。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/24-settings-bottom.png",
+    "title": "设置页下半部 · 云同步与数据管理",
+    "desc": "设置页下半部：数据导出/导入、本机存储说明、清空数据与云端账号相关入口。"
+  },
+  {
+    "group": "desktop",
+    "file": "desktop/25-home-dark.png",
+    "title": "首页 · 深色模式",
+    "desc": "左下角「深色模式」切换后的暖墨色调主题，整体结构不变。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/01-disclaimer.png",
+    "title": "启动门槛 · 使用须知与免责声明（首次打开）",
+    "desc": "未同意声明时的首屏：品牌 splash、免责声明正文、「我已阅读并同意」勾选框、「进入应用」与「先逛逛，稍后再说」。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/02-home-top.png",
+    "title": "首页首屏 · 今日天时与问事入口",
+    "desc": "顶部公历/农历/干支/节气与宜忌信息卡、问事输入框（问题卡开关 + 起课按钮 + 详细问事入口），下方实时盘与快捷问事。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/02b-home-qcard.png",
+    "title": "首页 · 展开「问题卡」（帮我想清楚）",
+    "desc": "首页输入框下方点「＋ 问题卡」展开 5 个梳理字段：在什么之间选择、什么时候要定、你能控制的部分、现在最担心什么、还有哪些没核实（可选，只存在本机）。填好后点「起课」会直接带到结果页的问题卡层。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/03-home-mid.png",
+    "title": "首页中段 · 九宫飞星与实时宜忌",
+    "desc": "首页上滑至「九宫飞星」入口（含流年方位简述）与「此刻 · 宜忌」卡：宜/忌白话条目与「查看完整盘面」按钮。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/04-home-bottom.png",
+    "title": "首页下半部 · 此刻问对、命盘与合婚入口",
+    "desc": "首页下段依次为「此刻问对」（AI 术语解释入口与快捷问题胶囊）、「命盘」（个人生辰卡 + 八字排盘/紫微斗数按钮 + 今日宜忌生成）与「合婚合盘」入口。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/04b-home-end.png",
+    "title": "首页最底部 · 合婚合盘与最近问事",
+    "desc": "继续滑到页面最底部，展示合婚合盘卡与最近问事列表（点击条目直接进入案例详情）。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/05-board-daliuren-pro.png",
+    "title": "大六壬完整盘面 · 专业盘面模式",
+    "desc": "完整盘面在「二、传统解释」下提供「摘要 / 白话解读 / 专业盘面」三档切换。专业模式展示课体概览、天地盘图、四课三传、课经与神将细节。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/06-board-daliuren-pro-2.png",
+    "title": "大六壬专业盘面 · 天地盘/四课三传细部",
+    "desc": "继续下滑专业盘面，查看天地盘宫格、四课与三传的干支、天将、六亲与遁干标注。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/07-board-daliuren-plain.png",
+    "title": "大六壬完整盘面 · 白话解读模式",
+    "desc": "切到「白话解读」：隐藏复杂排盘符号，展示这套盘面用白话怎么讲、宜做什么、不宜做什么。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/08-board-daliuren-summary.png",
+    "title": "大六壬完整盘面 · 摘要模式",
+    "desc": "切到「摘要」：把盘面浓缩成几条核心结论与提醒，适合不想看术语的用户。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/09-bazi-board.png",
+    "title": "八字排盘盘面页（由首页八字入口进入）",
+    "desc": "基于个人生辰排八字：四柱、十神、藏干、五行强弱、大运流年与喜用神简析，同样带摘要/白话/专业切换。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/10-ziwei-board.png",
+    "title": "紫微斗数盘面页（由首页紫微入口进入）",
+    "desc": "紫微斗数十二宫排盘（含真太阳时校正与格局库）：命宫身宫、主星辅星、四化与大限信息。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/11-wizard-step1-type.png",
+    "title": "问事向导 第1步 · 选择问题类型",
+    "desc": "未选类型时「下一步」置灰；下方展示 5 步进度条（类型 → 背景 → 术数 → 信息 → 结果）与问题类型方块胶囊。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/12-wizard-step1-selected.png",
+    "title": "问事向导 第1步 · 已选类型与术数推荐提示",
+    "desc": "选中「财务决策」后按钮点亮，下方提示系统推荐主术数与可搭配术数。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/13-wizard-step2-bg.png",
+    "title": "问事向导 第2步 · 问题标题与背景描述",
+    "desc": "必填问题标题（预填自首页输入）+ 问题描述 + 「更多背景（可选）」折叠开关。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/14-wizard-step2-more.png",
+    "title": "问事向导 第2步 · 展开更多背景",
+    "desc": "展开更多背景后：当前情绪、紧急程度、明确选项 A/B、涉及人物、对方信息与建议类型标签。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/15-wizard-step3-shu.png",
+    "title": "问事向导 第3步 · 选择术数与大六壬起课方式",
+    "desc": "分「实时起课（当下时课）」与「命理排盘（终身命理）」两组胶囊，带「荐」标推荐；下方可选大六壬起课方式。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/16-wizard-step4-info.png",
+    "title": "问事向导 第4步 · 补充生辰信息（滚轮时间选择器）",
+    "desc": "选了八字后进入第 4 步：自动带入个人资料生辰与地点，年月日时四列滚轮可滑动微调，支持时辰未知与真太阳时校正。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/17-result-top.png",
+    "title": "问事结果页首屏 · 问题卡回顾与「盘面事实」",
+    "desc": "带问题卡起课后的结果页：顶部「‹ 返回首页 / 问事 · 结果 / 重新起课」栏 →「问题卡」（起课时写下的处境 5 行回顾）→「一、盘面事实」（算法结果网格，可复算）→「二、传统解释」（摘要/白话/专业切换）。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/18-result-facts-explain.png",
+    "title": "问事结果页 · 传统解释切到「白话解读」",
+    "desc": "在结果页「二、传统解释」切到「白话解读」档：上方仍保留模式切换栏，下方按当前状态/总体倾向/主要机会/主要阻力/对方环境/建议行动/不建议/观察信号分行展示。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/19-result-plan.png",
+    "title": "问事结果页 · 「留给你自己判断」与判断行动表单",
+    "desc": "反思提问卡＋我的判断、我的行动、预期信号、复盘日期表单。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/20-case-detail-top.png",
+    "title": "案例详情首屏 · 基础信息与到期提醒",
+    "desc": "保存案例后自动进入案例详情：标题、类型/术数/起课时间等基础信息、问题卡回顾与判断行动编辑区。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/21-case-detail-mid.png",
+    "title": "案例详情中段 · 判断行动表单与「立即复盘」入口",
+    "desc": "案例详情往下滚到的中段：上方是「我的判断与行动」表单（我的判断 / 我打算采取的行动 / 预期会看到什么信号 / 计划回来复盘的日期），下方是「复盘」卡（复盘提醒日期 + 立即复盘主按钮）。注：此图拍摄时「我的判断/行动」两框为空，正因为保存时未先点中间的「留下我的判断」导致输入未进 a.plan——该真实 bug 已在本次参考包整理时一并修复。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/22-review-modal.png",
+    "title": "复盘弹窗 · 发生情况、依据帮助与行动回看",
+    "desc": "复盘弹窗「复盘 · 不是查准不准」：三组胶囊选择（结果是否发生：应验/部分应验/未应验/无法判断；当时的依据帮上忙了吗；你按当时的判断行动了吗）＋「实际结果」与「我的反思」两个文本框＋取消/保存复盘按钮。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/23-case-list.png",
+    "title": "复盘 Tab · 案例档案列表",
+    "desc": "底部第 2 个 Tab「复盘」直接进案例档案列表：顶部档案统计小卡（总条数/留下判断比例/回来复盘比例）、「档案统计」按钮、筛选开关与到期/待复盘置顶区。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/24-case-filter.png",
+    "title": "复盘 Tab · 多维筛选面板展开",
+    "desc": "展开筛选卡后：关键词、术数、问题类型、应验程度（含到期待复盘）、起讫日期、标签、收藏与「应用筛选 / 清空」。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/25-stats-top.png",
+    "title": "档案统计页 · 复盘使用指标与到期回看（单屏）",
+    "desc": "从案例列表点「档案统计」进入（整页一屏内）：2×2 指标卡（条问事、留下判断比例、回来复盘比例、待你回看数量）＋「不做命中率统计」立场说明＋「导出全部档案（JSON）」按钮＋「该回头看了」到期案例条目。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/26-case-filtered.png",
+    "title": "复盘 Tab · 应用「到期待复盘」筛选后的列表",
+    "desc": "在筛选面板把「应验程度」选为「到期待复盘」并点「应用筛选」后，列表只保留已到复盘期且未复盘的案例（带橙色「到期」角标）。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/27-feixing.png",
+    "title": "九宫飞星页 · 流年飞星盘",
+    "desc": "从首页进入的九宫飞星页：流年飞星九宫格方位图、各方位的宜忌与民俗提示。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/28-hehun-form.png",
+    "title": "合婚页 · 说明与甲方信息表单",
+    "desc": "合婚合盘页：《三命通会》五维评分说明 + 甲方（我）性别、出生日期时间、地点、真太阳时开关。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/29-hehun-form-b.png",
+    "title": "合婚页 · 乙方信息与起盘时间表单",
+    "desc": "继续下滑为乙方（对方）生辰信息、起盘时间与叠加实时盘多选胶囊、「生成合婚分析」按钮。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/30-hehun-result-top.png",
+    "title": "合婚结果 · 综合分与五维评分（含双层标题现状）",
+    "desc": "合婚结果首屏：大号综合参考分（如 75/100）、等级「可发展」与置信度（高 · 90/100）、五维评分条（年命纳音/生肖/日主/夫妻宫/夫星妻星，带权重百分比）。真实 UI 现状：页内叠了两个标题栏（「合婚合盘」与「合婚结果」），重做时可合并。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/31-hehun-result-dims.png",
+    "title": "合婚结果 · 五维明细与关系优势/留意点",
+    "desc": "五维评分细则（权重、得分、解释文案）、关系优势与需要留意的条目列表。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/32-classics-top.png",
+    "title": "典籍页首屏 · AI 问典籍与关键词搜索",
+    "desc": "底部第 3 个 Tab「典籍」：顶部典籍问答输入框、分类胶囊、关键词搜索框与书目卡片列表（书名、卷数/段落数、简介）。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/33-classics-books.png",
+    "title": "典籍页 · 书目卡片列表",
+    "desc": "下滑后的古籍书目卡片：按书名、作者/朝代与简介展示，点击任意一本进入阅读模式。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/34-classics-search.png",
+    "title": "典籍页 · 关键词检索结果",
+    "desc": "输入「求财」后按原文与释义检索，展示命中片段列表与出处，点击片段可展开上下文。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/35-classics-reader.png",
+    "title": "典籍阅读模式 · 章节正文与翻页",
+    "desc": "点击书目进入阅读模式：顶部返回栏 + 横向章节胶囊（当前章高亮，这里切到「卷一」以展示有正文的章节）＋正文区与底部上一章/下一章翻页。（注：第 0 章「序言」在该书数据里正文为空。）"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/36-me-top.png",
+    "title": "我的页首屏 · 个人资料卡片与功能分组",
+    "desc": "底部第 4 个 Tab「我的」：顶部个人信息卡（昵称、生辰、地点、年命）、本地数据概览与功能入口列表。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/37-me-groups.png",
+    "title": "我的页中段 · 档案、重要日期与模型配置",
+    "desc": "功能列表中段：问事档案、重要日期、模型/AI 配置入口、数据导入导出与备份、安全锁等分组入口。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/38-me-ai-config.png",
+    "title": "我的页 · 模型配置展开区（自带 Key 表单）",
+    "desc": "展开「模型配置」后展示本机自带 Key（BYOK）配置：三步引导说明、提供商下拉（默认 DeepSeek）、API Key 输入与「显示」按钮、「高级设置（接口地址/模型名/参数）」折叠、流式输出开关、备份导出是否含 Key 开关、「测试连接」按钮、CORS 提示及解读语气/长度下拉。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/39-me-bottom.png",
+    "title": "我的页底部 · 关于、安全与数据操作",
+    "desc": "我的页底部：关于与免责声明、应用锁/本地加密、导出备份、导入与清除数据按钮，以及版本号。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/40-important-list.png",
+    "title": "重要日期管理页",
+    "desc": "重要日期列表：按日期排序展示名称、公历/农历日期与距今天数，支持编辑与删除，底部「添加重要日期」按钮。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/41-important-modal.png",
+    "title": "重要日期新增弹窗",
+    "desc": "弹窗表单：名称、日期、备注、农历日期与闰月勾选、是否每年重复，底部确认/取消按钮。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/42-about-modal.png",
+    "title": "关于与免责声明弹窗",
+    "desc": "关于弹窗：版本号 V1.6.0、术数模块说明、古籍库规模、立场声明、「我们如何看待命理」入口与完整免责声明。"
+  },
+  {
+    "group": "mobile",
+    "file": "mobile/43-methodology.png",
+    "title": "方法论页 · 我们如何看待命理",
+    "desc": "独立子页：解释产品的文化视角、推理边界、为什么不做“断终身”与改命营销、如何正确使用问题卡与复盘。"
+  }
+]

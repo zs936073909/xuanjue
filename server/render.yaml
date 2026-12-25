@@ -6,7 +6,8 @@ services:
     region: oregon            # 免费档可选区域有限，按后台实际可选值改
     rootDir: server
     buildCommand: npm install
-    startCommand: node index.js
+    # 与线上 Render 服务实际启动命令保持一致：启动前先跑幂等 schema 迁移，再启动 Fastify
+    startCommand: node scripts/db-init.mjs && node index.js
     healthCheckPath: /health
     autoDeployTrigger: commit
     envVars:
@@ -14,6 +15,15 @@ services:
         value: production
       - key: LOG_LEVEL
         value: info
+      # 迁移失败时拒绝带病启动（避免旧 schema 导致 AI / 同步接口 500）
+      - key: DB_INIT_REQUIRED
+        value: "1"
+      # 向量知识库（可选）：仓库内 data/kb/vectors.i8 是用 text-embedding-v4（1024 维）预计算的，
+      # 因此 EMBEDDING_MODEL 必须与它一致，不能随便换其他模型，否则向量空间对不上。
+      # 在 Render Dashboard → Environment 里手动配置（不要写进仓库）：
+      #   EMBEDDING_API_KEY   对应平台的 Key（当前 StepFun 无 embedding 模型，需另配）
+      #   EMBEDDING_BASE_URL  兼容 OpenAI /embeddings 的地址，如 https://dashscope.aliyuncs.com/compatible-mode/v1
+      #   EMBEDDING_MODEL     text-embedding-v4（默认即此值，1024 维）
       # 下面三个必须在 Render 后台填（Dashboard → Environment），不要写进仓库：
       # JWT_SECRET        openssl rand -base64 48
       # DATABASE_URL      托管 Postgres 连接串，务必带 ?sslmode=require
@@ -29,6 +39,6 @@ services:
 #   1. 免费 Web Service 空闲 15 分钟后休眠，下次请求要等约 1 分钟唤醒。
 #      对云同步的影响：用户手动点「立即同步」时可能遇到一次明显卡顿。
 #   2. Render 免费 PostgreSQL 在创建 30 天后过期并被删除（有 14 天宽限期）。
-#      对云备份产品这是硬伤 —— 30 天后别人的加密备份会被平台清掉。
+#      对云同步产品是硬伤 —— 30 天后库里的用户同步数据会被平台清掉（所以生产已改用 Neon）。
 #   结论：可以用这套配置先跑通，正式对外请把数据库换成 Neon 免费档（不删数据，只挂起计算）。
 #   部署步骤见 docs/免费部署方案.md。

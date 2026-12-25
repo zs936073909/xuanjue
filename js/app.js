@@ -4242,8 +4242,23 @@
   }
 
   // ---------- 保存案例 ----------
+  // 保存/分享前先把结果页表单里的最新输入收进 a.plan：
+  // 用户填完判断后直接点底部「保存为案例」时，不应要求必须先点中间的「留下我的判断」。
+  function collectPlanFromDom(a){
+    if(typeof document==='undefined'||!document.getElementById('fMyJudge'))return;
+    const g=id=>{const e=document.getElementById(id);return e?String(e.value||'').trim():'';};
+    a.plan={judgment:g('fMyJudge'),action:g('fPlanAction'),signals:g('fPlanSignal'),reviewAt:g('fPlanDate')};
+  }
   function saveCurrentAsCase(a){
+    // 同一轮问事已保存过（含连点两次）：更新原案例而不是生成重复档案
+    const prev=a.savedCaseId?Store.getCase(a.savedCaseId):null;
     const obj=casePayload(a);
+    if(prev){
+      obj.id=prev.id;
+      obj.review=prev.review;
+      obj.reviewed=prev.reviewed;
+      if(prev.favor!=null)obj.favor=prev.favor;
+    }
     Store.saveCase(obj);
     a.savedCaseId=obj.id;
     clearAskDraft(); // 问事已落库，草稿不再需要
@@ -4255,6 +4270,7 @@
   }
   // 由当前问事状态构造案例对象（保存案例与结果页即时分享共用，避免两处重复拼装）
   function casePayload(a){
+    collectPlanFromDom(a);
     const c=a.computed;
     // 兼容旧数据结构：computed.shushu 为单一术数结果对象
     const isLegacyShu=c.shushu && typeof c.shushu==='object' && !Array.isArray(c.shushu) && c.shushu.name;

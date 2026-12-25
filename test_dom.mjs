@@ -123,6 +123,24 @@ ok('保存后跳转案例详情', pc.textContent.includes('案例详情'));
 ok('案例详情含标题', pc.textContent.includes('这段关系要不要继续'));
 ok('案例详情含立即复盘', !!d.getElementById('btnReview'));
 
+// 5b. 回归：不点「留下我的判断」直接点「保存为案例」也应带上刚输入的判断；连点两次不重复建档
+const casesBeforeQuick=w.Store.listCases().length;
+d.querySelector('.tab[data-tab="home"]').click();
+await sleep(50);
+d.getElementById('homeAskInput').value='要不要先小批量试单再下大单？';
+d.getElementById('btnHaGo').click();
+await sleep(120);
+d.getElementById('fMyJudge').value='未点中间按钮直接写的判断';
+d.getElementById('fPlanAction').value='周三前先订 20 件样品';
+const saveBtnOnce=d.getElementById('btnSaveCase');
+saveBtnOnce.click();
+saveBtnOnce.click(); // 第二次引用同一旧按钮模拟快速连点
+await sleep(80);
+const savedQuick=w.Store.listCases().find(c=>c.myJudge==='未点中间按钮直接写的判断');
+ok('直接保存也带上判断与行动', !!savedQuick && savedQuick.actions.includes('周三前先订 20 件样品'));
+ok('快速连点保存只生成一条案例', w.Store.listCases().length===casesBeforeQuick+1);
+// 当前停留在这条新案例的详情页，后续复盘流程直接在本案例上验证即可
+
 // 6. 复盘
 d.getElementById('btnReview').click();
 await sleep(50);
