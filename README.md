@@ -3,6 +3,8 @@
 > 帮你梳理问题、记录判断、回看决策。不预测现实，也不替你做决定。
 
 > 前端重做参考包（70 张全量现状截图 + 产品介绍 + 后端架构 + 前端重做方案）：[docs/redesign-reference](docs/redesign-reference/README.md)
+>
+> 想先快速看架构与全端总览：打开轻量单文件版 [architecture-overview.html](docs/redesign-reference/architecture-overview.html)（图片已内嵌，可离线阅读）。
 
 ## 它解决的问题
 
