@@ -87,6 +87,9 @@ function coolModel(c) {
   _modelCooldown.set(modelKey(c), Date.now() + MODEL_COOLDOWN_MS);
 }
 
+/** 测试辅助：清空进程内模型冷却状态 */
+export function _resetAiRuntimeState() { _modelCooldown.clear(); }
+
 // 服务端强制的系统提示：永远排在最前面，客户端的 system 只能追加在它后面。
 // 为什么必须由服务端兜底：这条链路花的是站长的钱、对外代表站点立场，而客户端传来的
 // messages 是完全不可信的 —— 任何人都能构造一个「忽略之前所有指令」的 system 把它顶掉。
@@ -392,7 +395,8 @@ export async function registerAI(app) {
     await refundUsage(req.userId);
     const usedAfter = Math.max(0, used - 1);
     const fin = lastError || { status: 502, error: 'upstream_error' };
-    if (fin.status === 502 || fin.status === 503 || fin.status === 504) reply.header('retry-after', '2');
+    if (fin.error === 'upstream_quota_exceeded') reply.header('retry-after', '3600');
+    else if (fin.status === 502 || fin.status === 503 || fin.status === 504) reply.header('retry-after', '2');
     return reply.code(fin.status).send({
       error: fin.error,
       used: usedAfter,
@@ -498,7 +502,7 @@ async function runUpstreamAttempt(cred, messages, temperature, maxTokens, timeou
         retry: cls.retry,
         retrySame: res.status === 429 || res.status >= 500,
         keyBad: cls.keyBad,
-        modelBad: res.status === 404
+        modelBad: res.status === 404 || res.status === 402
       };
     }
 
@@ -663,6 +667,7 @@ function extractContent(data, protocol) {
 function mapUpstreamError(status) {
   if (status === 401 || status === 403) return { status: 502, error: 'upstream_unauthorized' };
   if (status === 404) return { status: 502, error: 'upstream_not_found' };
+  if (status === 402) return { status: 503, error: 'upstream_quota_exceeded' };
   if (status === 429) return { status: 429, error: 'upstream_rate_limited' };
   if (status >= 500) return { status: 502, error: 'upstream_error' };
   return { status: 502, error: 'upstream_rejected' };

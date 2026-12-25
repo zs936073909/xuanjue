@@ -1626,6 +1626,7 @@ const Cloud = {
           upstream_unreachable: '连不上模型服务，请稍后重试。',
           upstream_unauthorized: '模型服务鉴权失败，请联系站长检查配置。',
           upstream_not_found: '模型或接口不存在，请联系站长检查配置。',
+          upstream_quota_exceeded: '模型账户额度不足或欠费，请充值或更换模型 Key；本次未扣次数。',
           upstream_rate_limited: '模型服务限流中，请稍后再试。',
           upstream_error: '模型服务开小差了，请稍后重试。',
           upstream_rejected: '模型服务拒绝了这次请求，请换个问法。',

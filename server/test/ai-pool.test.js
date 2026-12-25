@@ -217,6 +217,27 @@ test('跨厂商降级：甲厂全挂时自动换乙厂，用户无感拿到回�
   assert.equal(log.rows[1].status, 'upstream_error');
 });
 
+test('402 欠费：自动降级其他厂商，且不污染 Key 失败计数', async () => {
+  await pool.query(`update ai_keys set fails=0, status='active' where label='甲厂主Key'`);
+  await withMock(
+    { 'mock-a.test': { status: 402 }, 'mock-b.test': { content: 'beta-after-402' } },
+    async () => {
+      const r = await api('/v1/ai/chat', {
+        method: 'POST',
+        token: USER_TOKEN,
+        body: { messages: [{ role: 'user', content: '你好' }], difficulty: 'easy' }
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      assert.equal(r.body.content, 'beta-after-402');
+    }
+  );
+  const k = await pool.query(`select status, fails from ai_keys where label='甲厂主Key'`);
+  assert.equal(Number(k.rows[0].fails), 0, '402 是账户欠费，不算 Key 失效');
+  assert.equal(k.rows[0].status, 'active');
+  const { _resetAiRuntimeState } = await import('../routes/ai.js');
+  _resetAiRuntimeState();
+});
+
 test('Key 熔断：连续失败自动标 suspect，不再进候选', async () => {
   // 让甲厂连续失败 3 次（easy/mid/hard 各一次都打甲厂 priority 最小）
   for (let i = 0; i < 3; i++) {

@@ -277,6 +277,8 @@ export async function logRouting(entry) {
 /** 上游错误码 → 路由日志状态 + 是否值得换下一个候选 + 该不该记这笔账到 Key 头上 */
 export function classifyUpstream(status) {
   if (status === 401 || status === 403) return { status: 'upstream_unauthorized', retry: true, keyBad: true };
+  // 402 欠费/额度用尽：Key 本身有效（还能拉模型列表），但账户没钱；换其他厂商/候选尝试，不冤枉 Key。
+  if (status === 402) return { status: 'upstream_quota_exceeded', retry: true, keyBad: false };
   if (status === 429) return { status: 'rate_limited', retry: true, keyBad: false };
   // 404 是「模型名 / 路径不对」，不是 Key 的问题：同一家的所有 Key 都会一样错。
   // 把它算到 Key 头上会造成雪崩 —— 改一次模型名 → 全池 404 → 连续 3 次 → 所有 Key 被熔断

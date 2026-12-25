@@ -513,6 +513,7 @@
       upstream_empty:'模型这次没有返回内容，请重试。',
       upstream_unauthorized:'云端 Key 校验失败：请站长检查服务端 AI Key 配置。',
       upstream_not_found:'云端配置的模型不存在：请站长检查模型名。',
+      upstream_quota_exceeded:'云端模型账户额度不足或欠费：本次未扣次数，可稍后重试或改用自己填写的 Key。',
       ai_no_video_model:'云端模型池里没有支持视频理解的模型。请站长在后台配置 step-5-preview / step-3.7-flash 等多模态模型。',
       anthropic_no_video:'该厂商协议暂不支持视频分析，已自动跳过这一路。',
       upstream_rate_limited:'云端 Key 被模型服务商限流，请稍后重试。',
