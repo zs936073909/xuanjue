@@ -287,7 +287,7 @@
   // 设置
   const DEFAULT_SETTINGS={
     aiTone:'专业谨慎',aiLength:'标准',showTerm:true,autoAdvice:true,autoCopyPrompt:false,offlineMode:false,
-    darkMode:'auto',appLock:false,bioLock:false,localEncrypt:false,
+    darkMode:'dark',appLock:false,bioLock:false,localEncrypt:false,
     remindDaily:false,dailyTime:'08:00',remindReview:true,remindImportant:false,notificationEnabled:false,
     dlGuiRen:'昼夜贵人',dlSheHai:'涉害取深',yueJiang:'中气定将',realSolarTime:false,
     zhenTaiyang:false,tarotReverse:'随机正逆位',

@@ -52,7 +52,7 @@ const LS = {
     catch (e) { console.warn('[xj] 本机存储写入失败', k, e && e.name); return false; }
   }
 };
-const DEFAULT_SET = { theme: 'light', dlGuiRen: '昼夜贵人', dlSheHai: '涉害取深', yueJiang: '中气定将', tarotReverse: '随机正逆位', railHidden: false };
+const DEFAULT_SET = { theme: 'dark', dlGuiRen: '昼夜贵人', dlSheHai: '涉害取深', yueJiang: '中气定将', tarotReverse: '随机正逆位', railHidden: false };
 let settings = Object.assign({}, DEFAULT_SET, LS.get(K_SET, {}));
 function saveSettings() { LS.set(K_SET, settings); }
 
@@ -724,7 +724,51 @@ function qcardInputsHTML(card) {
     esc(card && card[k] || '') + '" placeholder="' + esc(ph) + '"></label>').join('');
 }
 
+let _compassInstance = null;
+let _compassDispose = null;
+function destroyCompass() {
+  if (_compassDispose) { _compassDispose(); _compassDispose = null; }
+  _compassInstance = null;
+  if (window.__compass) delete window.__compass;
+}
+function showCompassFallback(mount) {
+  const canvas = mount.querySelector('.compass-canvas');
+  if (canvas) canvas.remove();
+  mount.classList.add('is-fallback');
+  const state = $('#compassState');
+  if (state) state.textContent = '2D FALLBACK';
+}
+function mountHomeCompass() {
+  const mount = $('#compassMount');
+  if (!mount) return;
+  const spinBtn = $('#compassSpin');
+  const resetBtn = $('#compassReset');
+  mount.classList.remove('is-ready', 'is-fallback');
+  if (spinBtn) spinBtn.disabled = true;
+  if (resetBtn) resetBtn.disabled = true;
+  let loader;
+  try { loader = import('./compass3d.js'); }
+  catch (_) { showCompassFallback(mount); return; }
+  loader.then(({ mountCompass }) => {
+    if (!mount.isConnected) return;
+    const inst = mountCompass(mount);
+    if (!inst) { showCompassFallback(mount); return; }
+    _compassInstance = inst;
+    _compassDispose = inst.destroy;
+    window.__compass = inst;
+    mount.classList.add('is-ready');
+    if (spinBtn) spinBtn.disabled = false;
+    if (resetBtn) resetBtn.disabled = false;
+    const state = $('#compassState');
+    if (state) state.textContent = inst.getStats().webgl2 ? 'WEBGL2 / LIVE' : 'WEBGL / LIVE';
+  }).catch(err => {
+    if (!err || err.code !== 'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING') console.warn('[xj] 三维罗盘加载失败，使用二维降级', err);
+    showCompassFallback(mount);
+  });
+}
+
 function renderHome() {
+  destroyCompass();
   qtypeSel = '其他'; // 每次重绘首页都重置：上一次选的问题类型不该带到下一次
   const r = getRt();
   const cases = listCases();
@@ -732,9 +776,24 @@ function renderHome() {
   const cur = r.current === '大六壬' ? r.dl : (r.others[r.current] && r.others[r.current].comp);
 
   let h = '<div class="reading-inner" data-view="home">';
-  h += '<div class="kicker">玄决 · 传统文化视角</div>';
-  h += '<h1 class="home-h1">现在要拿的主意，是什么？</h1>';
-  h += '<p class="home-sub">写下来，先看清选项与期限；起一课，得到一个<b>有出处</b>的传统视角；然后留下你自己的判断，过些天回来对照。</p>';
+  h += '<section class="home-intro">' +
+    '<div class="hero-copy">' +
+      '<div class="hero-kicker"><span class="status-dot"></span>XUANJUE / DECISION ENGINE<span class="hero-version">V2.0</span></div>' +
+      '<h1 class="home-h1">把问题想清楚，<br><span>把判断留下来。</span></h1>' +
+      '<p class="home-sub">写下来，先看清选项与期限；起一课，得到一个<b>有出处</b>的传统视角；然后留下你自己的判断，过些天回来对照。</p>' +
+    '</div>' +
+    '<section class="hero-instrument" aria-label="三维交互罗盘">' +
+      '<div class="instrument-head"><span><i></i>LIVE COMPASS</span><span id="compassState">INITIALIZING</span></div>' +
+      '<div id="compassMount" class="compass-mount" tabindex="0" role="group" aria-label="三维罗盘，可拖动或使用左右方向键旋转">' +
+        '<div class="compass-fallback" aria-hidden="true">' + ambientCompassHTML() + '</div>' +
+        '<div class="compass-loading" aria-hidden="true"><span></span>CALIBRATING</div>' +
+      '</div>' +
+      '<div class="instrument-foot"><span>拖动旋转 · 方向键微调</span><div class="instrument-actions">' +
+        '<button class="instrument-btn" id="compassSpin" type="button">SPIN</button>' +
+        '<button class="instrument-btn" id="compassReset" type="button">RESET</button>' +
+      '</div></div>' +
+    '</section>' +
+  '</section>';
 
   // 到期复盘：产品的回头钩子。不催"准不准"，只提醒"该看看当时的判断了"
   if (due.length) {
@@ -834,6 +893,7 @@ function renderHome() {
   bindHome();
   bindRtChat();
   if (window.Fx) Fx.enhance(view);
+  mountHomeCompass();
 }
 function gzSpan(g) { return '<span style="font-family:var(--serif);letter-spacing:.06em">' + esc(g) + '</span>'; }
 function nc(k, v) { return '<span class="nc"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + '</span></span>'; }
@@ -3319,12 +3379,15 @@ function setNav(route) {
 }
 function applyTheme() {
   document.documentElement.setAttribute('data-theme', settings.theme);
+  document.documentElement.style.colorScheme = settings.theme;
   $('#themeLabel').textContent = settings.theme === 'dark' ? '浅色模式' : '深色模式';
   const meta = document.querySelector('meta[name=theme-color]');
+  if (meta) meta.content = settings.theme === 'dark' ? '#080a09' : '#f4f5f1';
 }
 
 /* ---------------- 路由 ---------------- */
 function route() {
+  destroyCompass();
   // 离开案例页前先落盘判断草稿（切页也会丢输入）
   if (_flushPlan) { const f = _flushPlan; _flushPlan = null; f(); }
   closeBoard();
@@ -3438,8 +3501,17 @@ function goAsk() {
 $('#newAsk').onclick = () => { goAsk(); closeRailOnNarrow(); };
 // 六爻重摇（全局事件委托，覆盖时课页/案例页/盘面抽屉）
 document.addEventListener('click', e => {
+  const jelly = e.target.closest('.new-btn,.btn,.ask-send,.chat-send,.instrument-btn');
+  if (jelly && !jelly.disabled && !noMotion()) {
+    jelly.classList.remove('jelly-pop');
+    void jelly.offsetWidth;
+    jelly.classList.add('jelly-pop');
+    setTimeout(() => jelly.classList.remove('jelly-pop'), 560);
+  }
   const b = e.target.closest('[data-replay]');
   if (b) replayLiuYao(b);
+  if (e.target.closest('#compassSpin') && _compassInstance) _compassInstance.spin();
+  if (e.target.closest('#compassReset') && _compassInstance) _compassInstance.reset();
 });
 $('#nav').addEventListener('click', e => {
   const b = e.target.closest('.nav-item');
@@ -3476,7 +3548,7 @@ window.addEventListener('resize', () => {
 });
 window.addEventListener('hashchange', route);
 // 刷新/关页前把判断草稿落盘（blur 不一定来得及触发）
-window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); });
+window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); destroyCompass(); });
 
 /* ---------------- 玄学背景交互：磁针追鼠标 / 铜钱 3D 倾摆可拨 / 景深视差 ---------------- */
 function ambientFX() {

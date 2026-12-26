@@ -1,7 +1,7 @@
 // service-worker.js — 玄决 PWA 离线缓存与通知支持
 // 缓存名跟发布版本走：改这个值 = 旧缓存整批作废、用户下次打开拿到新资源。
 // 必须与历史发布用过名的名字都不同 —— 复用旧名字会直接命中旧缓存，「更新了却没生效」。
-const CACHE_VERSION = 'v1.6.0-20261220';
+const CACHE_VERSION = 'v1.6.0-20261226';
 const STATIC_CACHE = 'xuanjue-static-' + CACHE_VERSION;
 const DATA_CACHE = 'xuanjue-data-' + CACHE_VERSION;
 
@@ -33,6 +33,7 @@ const STATIC_ASSETS = [
   './js/store.js',
   './js/vendor-loader.js',
   './js/vendor/lunar-javascript.min.js',
+  './js/vendor/THREE-LICENSE.txt',
   './js/ziwei-patterns.js',
   './js/ziwei-solar.js',
   './manifest.json'

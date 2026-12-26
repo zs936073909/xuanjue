@@ -1,13 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#F0EEE6" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#211F1C" media="(prefers-color-scheme: dark)">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#080a09">
 <meta name="description" content="玄决 —— 以传统术数为文化视角，帮你梳理问题、记录判断、回看决策的个人工具。排盘与记录都在本机完成，不替你做决定。">
 <title>玄决 · 把问题想清楚，把判断留下来</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7.5' fill='%23C15F3C'/%3E%3Cg fill='none' stroke='%23FBF6F0'%3E%3Ccircle cx='16' cy='16' r='13.6' stroke-width='1.8'/%3E%3Cg stroke-width='1.15'%3E%3Cline x1='16' y1='26.4' x2='16' y2='29.1'/%3E%3Cline x1='21.75' y1='6.04' x2='22.55' y2='4.66'/%3E%3Cline x1='25.96' y1='10.25' x2='27.34' y2='9.45'/%3E%3Cline x1='26.4' y1='16' x2='29.1' y2='16'/%3E%3Cline x1='25.96' y1='21.75' x2='27.34' y2='22.55'/%3E%3Cline x1='21.75' y1='25.96' x2='22.55' y2='27.34'/%3E%3Cline x1='16' y1='26.1' x2='16' y2='29.1'/%3E%3Cline x1='10.25' y1='25.96' x2='9.45' y2='27.34'/%3E%3Cline x1='6.04' y1='21.75' x2='4.66' y2='22.55'/%3E%3Cline x1='5.6' y1='16' x2='2.9' y2='16'/%3E%3Cline x1='6.04' y1='10.25' x2='4.66' y2='9.45'/%3E%3Cline x1='10.25' y1='6.04' x2='9.45' y2='4.66'/%3E%3C/g%3E%3Cg stroke-width='1.9'%3E%3Cline x1='16' y1='5.6' x2='16' y2='2.9'/%3E%3Cline x1='26.4' y1='16' x2='29.1' y2='16'/%3E%3Cline x1='16' y1='26.4' x2='16' y2='29.1'/%3E%3Cline x1='5.6' y1='16' x2='2.9' y2='16'/%3E%3C/g%3E%3Crect x='9.1' y='9.1' width='13.8' height='13.8' rx='1.6' transform='rotate(45 16 16)' stroke-width='1.7'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='1.5' fill='%23FBF6F0'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7.5' fill='%23c8ff4d'/%3E%3Cg fill='none' stroke='%23080a09'%3E%3Ccircle cx='16' cy='16' r='13.6' stroke-width='1.8'/%3E%3Cg stroke-width='1.15'%3E%3Cline x1='16' y1='26.4' x2='16' y2='29.1'/%3E%3Cline x1='21.75' y1='6.04' x2='22.55' y2='4.66'/%3E%3Cline x1='25.96' y1='10.25' x2='27.34' y2='9.45'/%3E%3Cline x1='26.4' y1='16' x2='29.1' y2='16'/%3E%3Cline x1='25.96' y1='21.75' x2='27.34' y2='22.55'/%3E%3Cline x1='21.75' y1='25.96' x2='22.55' y2='27.34'/%3E%3Cline x1='16' y1='26.1' x2='16' y2='29.1'/%3E%3Cline x1='10.25' y1='25.96' x2='9.45' y2='27.34'/%3E%3Cline x1='6.04' y1='21.75' x2='4.66' y2='22.55'/%3E%3Cline x1='5.6' y1='16' x2='2.9' y2='16'/%3E%3Cline x1='6.04' y1='10.25' x2='4.66' y2='9.45'/%3E%3Cline x1='10.25' y1='6.04' x2='9.45' y2='4.66'/%3E%3C/g%3E%3Cg stroke-width='1.9'%3E%3Cline x1='16' y1='5.6' x2='16' y2='2.9'/%3E%3Cline x1='26.4' y1='16' x2='29.1' y2='16'/%3E%3Cline x1='16' y1='26.4' x2='16' y2='29.1'/%3E%3Cline x1='5.6' y1='16' x2='2.9' y2='16'/%3E%3C/g%3E%3Crect x='9.1' y='9.1' width='13.8' height='13.8' rx='1.6' transform='rotate(45 16 16)' stroke-width='1.7'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='1.5' fill='%23080a09'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="css/app.css">
 <script>
 /* 缓存兜底：旧版手机网页曾注册过 Service Worker，它会缓存优先、把老访客锁在旧界面。

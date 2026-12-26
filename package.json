@@ -31,7 +31,8 @@
     "playwright-core": "^1.63.0",
     "qimendunjia-standalone": "^0.1.0",
     "tarot-card-meanings": "^1.0.2",
-    "tarotoo-tarot": "^2.0.0"
+    "tarotoo-tarot": "^2.0.0",
+    "three": "^0.180.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^6.1.2",

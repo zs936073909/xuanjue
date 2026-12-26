@@ -364,12 +364,20 @@
       b.appendChild(sp);
       setTimeout(()=>sp.remove(),520);
     });
+    // 果冻按压：只动 transform，不触发布局；系统减弱动效时不播放
+    document.addEventListener('click',e=>{
+      const b=e.target&&e.target.closest?e.target.closest('.btn,.ask-btn,.quick-card,.instrument-btn'):null;
+      if(!b||b.disabled||(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))return;
+      b.classList.remove('jelly-pop');void b.offsetWidth;b.classList.add('jelly-pop');
+      setTimeout(()=>b.classList.remove('jelly-pop'),560);
+    });
     // 应用切到后台后自动上锁；切回前台时刷新提醒调度
     document.addEventListener('visibilitychange',()=>{
       if(document.hidden && Store.getLockState().appLock){Store.lockApp();}
       else if(!document.hidden){startReminderLoop();}
     });
     window.addEventListener('pagehide',()=>{
+      destroyApkCompass();
       if(Store.getLockState().appLock){Store.lockApp();}
     });
     // PWA 安装提示
@@ -500,13 +508,12 @@
     const s=Store.getSettings();
     const html=document.documentElement;
     const prefersDark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
-    if(s.darkMode==='light'){html.setAttribute('data-theme','light');}
-    else if(s.darkMode==='dark'){html.removeAttribute('data-theme');}
-    else{
-      // auto：默认深色主题，仅系统明确浅色时切换
-      if(!prefersDark){html.setAttribute('data-theme','light');}
-      else{html.removeAttribute('data-theme');}
-    }
+    const light=s.darkMode==='light'||(s.darkMode!=='dark'&&!prefersDark);
+    html.classList.toggle('light',light);
+    html.setAttribute('data-theme',light?'light':'dark');
+    html.style.colorScheme=light?'light':'dark';
+    const meta=document.querySelector('meta[name="theme-color"]');
+    if(meta)meta.content=light?'#f4f5f1':'#080a09';
   }
   // ================= 系统通知：Web Notification / Capacitor LocalNotifications 双通道 =================
   function capNotifApi(){
@@ -695,7 +702,45 @@
     },30000);
   }
 
+  let _apkCompass=null;
+  let _apkCompassDispose=null;
+  function destroyApkCompass(){
+    if(_apkCompassDispose){try{_apkCompassDispose();}catch(_){}}
+    _apkCompass=null;_apkCompassDispose=null;
+    if(window.__apkCompass)delete window.__apkCompass;
+  }
+  function showApkCompassFallback(mount){
+    const canvas=mount.querySelector('.compass-canvas');if(canvas)canvas.remove();
+    mount.classList.add('is-fallback');
+    const state=$('#apkCompassState');if(state)state.textContent='2D FALLBACK';
+  }
+  function mountApkCompass(){
+    const mount=$('#apkCompassMount');
+    if(!mount)return;
+    const spinBtn=$('#apkCompassSpin'),resetBtn=$('#apkCompassReset');
+    mount.classList.remove('is-ready','is-fallback');
+    if(spinBtn)spinBtn.disabled=true;
+    if(resetBtn)resetBtn.disabled=true;
+    let loader;
+    try{loader=import('./compass3d.js');}
+    catch(_){showApkCompassFallback(mount);return;}
+    loader.then(({mountCompass})=>{
+      if(!mount.isConnected)return;
+      const inst=mountCompass(mount);
+      const state=$('#apkCompassState');
+      if(!inst){showApkCompassFallback(mount);return;}
+      _apkCompass=inst;_apkCompassDispose=inst.destroy;window.__apkCompass=inst;
+      mount.classList.add('is-ready');
+      if(spinBtn)spinBtn.disabled=false;
+      if(resetBtn)resetBtn.disabled=false;
+      if(state)state.textContent=inst.getStats().webgl2?'WEBGL2 / LIVE':'WEBGL / LIVE';
+    }).catch(err=>{
+      if(!err||err.code!=='ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING')console.warn('[xj] APK 三维罗盘加载失败，使用二维降级',err);
+      showApkCompassFallback(mount);
+    });
+  }
   function renderTab(){
+    destroyApkCompass();
     if(state.clockInterval){clearInterval(state.clockInterval);state.clockInterval=null;}
     document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.tab===state.tab));
     const c=$('#page-container');
@@ -707,6 +752,7 @@
     else if(state.tab==='ask')c.innerHTML=pageCaseList();
     else if(state.tab==='classics')c.innerHTML=pageClassics();
     else if(state.tab==='me')c.innerHTML=pageMe();
+    if(state.tab==='home'&&!state.subPage)mountApkCompass();
     bindTab();
     // iOS 式页面推进动效：前进向右推入，后退向左退场（state.navDir 由后退入口设置，用后即重置）
     const back=state.navDir==='back';
@@ -814,7 +860,7 @@
 
     let h='';
     // ===== iOS 大标题导航 =====
-    h+=`<div class="phead ios-head"><div><div class="ptitle">玄<em>决</em></div><div class="psub">传统术数视角的个人梳理工具</div></div><div class="ih-time"><div class="ih-date">${now.getFullYear()}.${pad(now.getMonth()+1)}.${pad(now.getDate())} · 周${weekCN}</div><div class="ih-clock" id="homeClock">${pad(now.getHours())}:${pad(now.getMinutes())}</div><div class="ih-note">不预测 · 不替你做决定</div></div></div>`;
+    h+=`<div class="phead ios-head apk-hero"><div class="apk-hero-copy"><div class="apk-kicker"><span class="status-dot"></span>玄决 / DECISION INSTRUMENT<em>V1.6</em></div><h1>把问题想清楚，<span>把判断留下来。</span></h1><p>术数是一面镜子。帮你看清犹豫、厘清选择，再把每一次判断留给未来的自己。</p></div><div class="ih-time"><div class="ih-date">${now.getFullYear()}.${pad(now.getMonth()+1)}.${pad(now.getDate())} · 周${weekCN}</div><div class="ih-clock" id="homeClock">${pad(now.getHours())}:${pad(now.getMinutes())}</div><div class="ih-note">不预测 · 不替你做决定</div></div></div>`;
 
     // ===== 主行动：问事 =====
     // 首页第一屏只做一件事：把处境写下来。此刻天时降到下面当背景。
@@ -841,6 +887,16 @@
     h+=`<button class="btn-link" id="btnAskMore" type="button">细问 · 选时间换法门</button>`;
     h+=`<button class="btn primary" id="btnHaGo" type="button">起课</button>`;
     h+=`</div>`;
+    h+=`</div>`;
+
+    // ===== 可操作器物：与网页端同一份 Three.js 模块，失败自动降级 =====
+    h+=`<div class="apk-instrument rv d2">`;
+    h+=`<div class="apk-instrument-head"><span><i></i>LIVE COMPASS</span><em id="apkCompassState">INITIALIZING</em></div>`;
+    h+=`<div class="compass-mount" id="apkCompassMount" tabindex="0" role="img" aria-label="可拖动三维罗盘，左右方向键旋转，Home 复位">`;
+    h+=`<div class="compass-fallback" aria-hidden="true"><svg viewBox="0 0 240 240" fill="none"><circle cx="120" cy="120" r="104" stroke="currentColor" stroke-width="2" opacity=".55"/><circle cx="120" cy="120" r="91" stroke="currentColor" stroke-width="5" stroke-dasharray="1 9" opacity=".7"/><circle cx="120" cy="120" r="66" stroke="currentColor" opacity=".25"/><path d="M120 31v20M120 189v20M31 120h20M189 120h20" stroke="currentColor" stroke-width="3"/><path d="M120 48l13 72-13 15-13-15 13-72Z" fill="#d9513f"/><path d="M120 192l-13-72 13-15 13 15-13 72Z" fill="#e9eee7"/><circle cx="120" cy="120" r="10" fill="#c8ff4d"/><text x="120" y="88" text-anchor="middle" fill="currentColor" font-size="15" font-family="serif">玄</text></svg></div>`;
+    h+=`<div class="compass-loading"><span></span>LOADING</div>`;
+    h+=`</div>`;
+    h+=`<div class="apk-instrument-foot"><span>拖动盘面 · 感受进退</span><div class="instrument-actions"><button class="instrument-btn" id="apkCompassSpin">SPIN</button><button class="instrument-btn" id="apkCompassReset">RESET</button></div></div>`;
     h+=`</div>`;
 
     // ===== 重要日期提醒：未来 7 天 + 昨天（没有临近日期时不占位，保持首页清爽） =====
@@ -983,6 +1039,9 @@
     };
     const goArch=$('#btnGoArchive');if(goArch)goArch.onclick=()=>{state.tab='ask';state.subPage='';renderTab();};
     const haDue=$('#btnHaDue');if(haDue)haDue.onclick=()=>{state.tab='ask';state.subPage='';renderTab();};
+    const apkSpin=$('#apkCompassSpin'),apkReset=$('#apkCompassReset');
+    if(apkSpin)apkSpin.onclick=()=>{if(_apkCompass)_apkCompass.spin();};
+    if(apkReset)apkReset.onclick=()=>{if(_apkCompass)_apkCompass.reset();};
 
     // 首页实时时钟：首次入场从 00:00 滚动到当前时刻，之后每秒刷新
     const homeClock=$('#homeClock');

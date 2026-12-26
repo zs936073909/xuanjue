@@ -35,7 +35,10 @@ const PRECACHE_SKIP_PREFIX = ['data/', 'service-worker.js'];
 const PRECACHE_SKIP_FILES = [
   'js/iztro.min.js',
   'js/vendor/tarot-kit.min.js',
-  'js/vendor/qimendunjia-standalone.min.js'
+  'js/vendor/qimendunjia-standalone.min.js',
+  'js/compass3d.js',
+  'js/vendor/three.module.min.js',
+  'js/vendor/three.core.min.js'
 ];
 
 // webapp/js/engines 与 js/ 是同一批引擎的物理拷贝（桌面端与 APK 端同源）。
@@ -45,6 +48,11 @@ const WEBAPP_ENGINES = [
   'classics.js', 'ziwei-patterns.js', 'ziwei-solar.js', 'iztro.min.js'
 ];
 const WEBAPP_VENDOR = ['lunar-javascript.min.js', 'qimendunjia-standalone.min.js', 'tarot-kit.min.js'];
+const WEBAPP_THREE = [
+  { from: 'node_modules/three/build/three.module.min.js', out: 'vendor/three.module.min.js' },
+  { from: 'node_modules/three/build/three.core.min.js', out: 'vendor/three.core.min.js' },
+  { from: 'node_modules/three/LICENSE', out: 'vendor/THREE-LICENSE.txt' }
+];
 
 // vendor 大库：npm 包 → window.X 全局（见 build/*-entry.js）
 // notice 会写在产物首行，标明来源、版本与许可证，避免打包后无法追溯（供应链透明度）。
@@ -287,7 +295,18 @@ function syncWebappEngines() {
   }
   const decSrc = path.join(JS_SRC, 'decision.js');
   if (fs.existsSync(decSrc)) { copyFile(decSrc, path.join(ROOT, 'webapp', 'js', 'decision.js')); n++; }
+  const compassSrc = path.join(JS_SRC, 'compass3d.js');
+  if (fs.existsSync(compassSrc)) copyFile(compassSrc, path.join(ROOT, 'webapp', 'js', 'compass3d.js'));
+  let threeCount = 0;
+  for (const f of WEBAPP_THREE) {
+    const src = path.join(ROOT, f.from);
+    if (!fs.existsSync(src)) { log('  ! 缺少', f.from, '（请先 npm install）跳过'); continue; }
+    copyFile(src, path.join(JS_SRC, f.out));
+    copyFile(src, path.join(ROOT, 'webapp', 'js', f.out));
+    threeCount++;
+  }
   log('[webapp] 已从 js/ 同步 ' + n + ' 个引擎文件到 webapp/js/engines');
+  log('[webapp/APK] Three.js 按需模块已同步 ' + threeCount + '/' + WEBAPP_THREE.length + ' 项');
 }
 
 if (MODE === 'vendor') await buildVendor();
