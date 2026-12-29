@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
+const appCSS = fs.readFileSync(path.join(ROOT, 'webapp/css/app.css'), 'utf8');
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
@@ -39,13 +40,118 @@ let pass = 0, fail = 0;
 function ok(name, cond) { console.log((cond ? '✓ ' : '✗ ') + name); cond ? pass++ : fail++; }
 const nav = route => { d.querySelector('.nav-item[data-route="' + route + '"]').click(); };
 const modalYes = () => d.querySelector('#modalRoot [data-act=yes]').click();
+function firePointer(type, target, x, y, pointerId = 7) {
+  const ev = new w.Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperties(ev, {
+    pointerId: { value: pointerId }, clientX: { value: x }, clientY: { value: y }, button: { value: 0 }
+  });
+  target.dispatchEvent(ev);
+  return ev;
+}
 
 await sleep(1500);
 ok('页面加载无报错', errors.length === 0);
 ok('首页渲染', !!d.querySelector('#view .reading-inner'));
 ok('侧栏含重要日期入口', !!d.querySelector('.nav-item[data-route="important"]'));
+ok('默认使用暖纸配色并移除黑绿主题', d.documentElement.dataset.theme === 'light' &&
+  appCSS.includes('--paper:#f2eee6') && appCSS.includes('--ink:#18232f') &&
+  appCSS.includes('--clay:#a64832') && !appCSS.includes('#080a09') && !appCSS.includes('.compass-mount'));
+ok('首页显示实时大六壬盘与时间控件', !!d.querySelector('.lr-home-plate svg.shipan') &&
+  !!d.getElementById('rtInput') && !!d.getElementById('lrNowBtn'));
+ok('六壬盘具有立体盘面、悬浮天盘与刻度细节', !!d.querySelector('.lr-home-plate .shipan-stage') &&
+  !!d.querySelector('.lr-home-plate .sp-heaven-face') && d.querySelectorAll('.lr-home-plate .sp-tick').length === 96 &&
+  appCSS.includes('perspective(1200px)') && appCSS.includes('transform-style:preserve-3d'));
+ok('盘面父层不拦截上半盘点击', /\.shipan-wrap\{[^}]*pointer-events:none/.test(appCSS) &&
+  appCSS.includes('.shipan-stage,.sp-console,.sp-legend,.lr-lesson-strip{pointer-events:auto}'));
+ok('盘体具有底座、盘沿、天盘与轴心多层厚度', !!d.querySelector('.lr-home-plate .sp-base-depth') &&
+  !!d.querySelector('.lr-home-plate .sp-rim-edge') && !!d.querySelector('.lr-home-plate .sp-bevel-hi') &&
+  !!d.querySelector('.lr-home-plate .sp-heaven-side') && !!d.querySelector('.lr-home-plate .sp-heaven-glint') &&
+  !!d.querySelector('.lr-home-plate .sp-hub-depth') && !!d.querySelector('.lr-home-plate .sp-hub-inner') &&
+  appCSS.includes('translate3d(0,16px,-14px)'));
+const homePlate = d.querySelector('.lr-home-plate .shipan-wrap');
+const homeStage = homePlate.querySelector('.shipan-stage');
+ok('六壬盘支持键盘与触控操作', homeStage.tabIndex === 0 && homeStage.getAttribute('role') === 'button' &&
+  !!homePlate.querySelector('[data-sp-view]') && !!homePlate.querySelector('[data-sp-reset]'));
+firePointer('pointerdown', homeStage, 100, 100);
+firePointer('pointermove', homeStage, 150, 70);
+firePointer('pointerup', homeStage, 150, 70);
+ok('拖动鼠标可旋转盘面视角', parseFloat(homePlate.style.getPropertyValue('--plate-tilt-z')) > 0 &&
+  parseFloat(homePlate.style.getPropertyValue('--plate-tilt-x')) > 9);
+homePlate.querySelector('[data-sp-view]').click();
+ok('可切换为平面视图', homePlate.classList.contains('sp-flat') &&
+  homePlate.querySelector('[data-sp-view]').getAttribute('aria-pressed') === 'true');
+homePlate.querySelector('[data-sp-reset]').click();
+ok('可重置盘面视角', !homePlate.classList.contains('sp-flat') &&
+  !homePlate.style.getPropertyValue('--plate-tilt-x') && !homePlate.style.getPropertyValue('--plate-tilt-z'));
+firePointer('pointerdown', homeStage, 120, 120);
+firePointer('pointerup', homeStage, 120, 120);
+ok('点按盘面可切换查看状态', homePlate.dataset.spFocus === 'plate' &&
+  homePlate.querySelector('[data-sp-focus-readout]').textContent === '天地盘');
+homePlate.dataset.spFocus = 'all';
+const upperHit = homePlate.querySelector('.sp-heaven-face');
+firePointer('pointerdown', upperHit, 120, 40);
+firePointer('pointerup', upperHit, 120, 40);
+ok('盘面上半区域可点按', homePlate.dataset.spFocus === 'plate');
+homePlate.dataset.spFocus = 'all';
+const lowerHit = homePlate.querySelector('.sp-e.card');
+firePointer('pointerdown', lowerHit, 120, 260);
+firePointer('pointerup', lowerHit, 120, 260);
+ok('盘面下半区域可点按', homePlate.dataset.spFocus === 'plate');
 
-// 1) 重要日期：新增 → 列表 → 首页提醒条
+// 1) 六壬盘随时间变化，并把指定时间带入新案例与动画演示
+const plateBefore = d.querySelector('.lr-home-plate svg.shipan').innerHTML;
+const cast = new Date(); cast.setHours((cast.getHours() + 2) % 24); cast.setSeconds(0, 0);
+const localCast = cast.getFullYear() + '-' + String(cast.getMonth() + 1).padStart(2, '0') + '-' +
+  String(cast.getDate()).padStart(2, '0') + 'T' + String(cast.getHours()).padStart(2, '0') + ':' +
+  String(cast.getMinutes()).padStart(2, '0');
+const timeInput = d.getElementById('rtInput');
+timeInput.value = localCast;
+timeInput.dispatchEvent(new w.Event('change'));
+await sleep(300);
+ok('指定时间后六壬盘重排', d.getElementById('lrState').textContent.includes('指定时刻') &&
+  d.querySelector('.lr-home-plate svg.shipan').innerHTML !== plateBefore);
+d.getElementById('askInput').value = '六壬动画验收';
+d.getElementById('askSend').click();
+await sleep(500);
+const newCase = JSON.parse(w.localStorage.getItem('xj_web_cases') || '[]').find(c => c.title === '六壬动画验收');
+ok('新案例保存实际起课时间', !!newCase && newCase.castAt === cast.toISOString());
+ok('大六壬起课后自动打开排盘演示', !!d.querySelector('#modalRoot.lr-open .lr-demo') && !!d.getElementById('btnLiuRenDemo'));
+const stepTags = [...d.querySelectorAll('[data-lr-step]')].map(x => x.querySelector('span').textContent);
+ok('演示包含完整六步', stepTags.join('→') === '定时→天地盘→天将→四课→三传→收盘');
+if (d.getElementById('lrDemoPlay').textContent.includes('暂停')) d.getElementById('lrDemoPlay').click();
+ok('第一步只显示基础盘层', d.querySelector('#modalRoot').dataset.step === '1' &&
+  d.querySelectorAll('.sp-layer.is-visible').length === 1);
+d.getElementById('lrDemoNext').click();
+ok('第二步旋起天盘', d.querySelector('#modalRoot').dataset.step === '2' &&
+  d.querySelector('#modalRoot svg.shipan').classList.contains('is-spun') &&
+  d.querySelectorAll('.sp-layer.is-visible').length === 2);
+d.querySelector('[data-lr-step="6"]').click();
+ok('第六步显示全部图层与进度', d.querySelector('#modalRoot').dataset.step === '6' &&
+  new Set([...d.querySelectorAll('.sp-layer.is-visible')].map(x => x.dataset.layer)).size === 6 &&
+  d.getElementById('lrDemoProgress').style.getPropertyValue('--lr-progress') === '100%');
+d.getElementById('lrDemoClose').click();
+await sleep(2900);
+ok('关闭演示后定时器不会重新打开', !d.querySelector('#modalRoot.lr-open'));
+d.getElementById('btnLiuRenDemo').click();
+await sleep(80);
+const demoStage = d.querySelector('#modalRoot .shipan-stage');
+firePointer('pointerdown', demoStage, 160, 160);
+firePointer('pointerup', demoStage, 160, 160);
+ok('全屏演示中可直接点按盘面推进步骤', d.querySelector('#modalRoot').dataset.step === '2');
+d.getElementById('lrDemoClose').click();
+
+// 减弱动效：直接展示最终盘态，不自动播放
+const originalMatchMedia = w.matchMedia;
+w.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+d.getElementById('btnLiuRenDemo').click();
+await sleep(100);
+ok('减弱动效直接停在最终步骤', d.querySelector('#modalRoot').dataset.step === '6' &&
+  d.getElementById('lrDemoPlay').getAttribute('aria-pressed') === 'false' &&
+  !d.querySelector('#modalRoot svg.shipan').classList.contains('sp-animate'));
+d.getElementById('lrDemoClose').click();
+w.matchMedia = originalMatchMedia;
+
+// 2) 重要日期：新增 → 列表 → 首页提醒条
 nav('important');
 await sleep(250);
 ok('重要日期页渲染', d.body.textContent.includes('重要日期') && !!d.getElementById('btnAddImp'));
@@ -103,6 +209,7 @@ ok('状态筛选生效', d.querySelectorAll('.hist-item').length === 1 && d.body
 w.location.hash = '#/case/c1';
 await sleep(400);
 ok('案例页渲染', !!d.getElementById('btnCopyCase'));
+ok('旧案例无 castAt 时兼容 createdAt', !!d.getElementById('btnLiuRenDemo') && !d.body.textContent.includes('Invalid Date'));
 d.getElementById('btnCopyCase').click();
 await sleep(200);
 ok('复制摘要给出提示', d.getElementById('toast').textContent.includes('复制'));

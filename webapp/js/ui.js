@@ -15,6 +15,7 @@ const pad = n => String(n).padStart(2, '0');
 function fmtDT(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
 function fmtMD(d) { return pad(d.getMonth() + 1) + '月' + pad(d.getDate()) + '日 ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
 function uid() { return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+function fmtLocalInput(d) { return fmtDT(d).slice(0, 16); }
 
 const QTYPES = ['感情关系', '事业合作', '财务决策', '签约交易', '出行移动', '健康倾向', '其他'];
 const METHODS = ['大六壬', '梅花易数', '小六壬', '六爻', '塔罗', '奇门遁甲'];
@@ -52,7 +53,7 @@ const LS = {
     catch (e) { console.warn('[xj] 本机存储写入失败', k, e && e.name); return false; }
   }
 };
-const DEFAULT_SET = { theme: 'dark', dlGuiRen: '昼夜贵人', dlSheHai: '涉害取深', yueJiang: '中气定将', tarotReverse: '随机正逆位', railHidden: false };
+const DEFAULT_SET = { theme: 'light', dlGuiRen: '昼夜贵人', dlSheHai: '涉害取深', yueJiang: '中气定将', tarotReverse: '随机正逆位', railHidden: false };
 let settings = Object.assign({}, DEFAULT_SET, LS.get(K_SET, {}));
 function saveSettings() { LS.set(K_SET, settings); }
 
@@ -137,7 +138,7 @@ function computeDL(date, qType) {
     questionType: qType, guiRenMode: settings.dlGuiRen, sheHaiMode: settings.dlSheHai
   });
   const plain = DaLiuRen.plainLang(ke, qType);
-  return { name: '大六壬', ke, plain, baZi: bz, yj, sc };
+  return { name: '大六壬', date, ke, plain, baZi: bz, yj, sc };
 }
 async function computeMethod(name, date, qType) {
   await ensureVendor(name);
@@ -163,10 +164,10 @@ const app = $('#app');
 const view = $('#view');
 const boardInner = $('#boardInner');
 // rt：此刻时课缓存，跨时辰即失效
-let rt = null;
+let rt = null, homeCastDate = null;
 function rtKey(d) { const sc = Lunar.getShiChen(d); return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + '#' + sc.index; }
-function buildRt() {
-  const now = new Date();
+function buildRt(d) {
+  const now = d || new Date();
   const bz = Lunar.getBaZi(now);
   const lunar = Lunar.solarToLunar(now);
   const jq = Lunar.currentNextJieQi(now);
@@ -184,7 +185,11 @@ function buildRt() {
     current: '大六壬'
   };
 }
-function getRt() { if (!rt || rt.key !== rtKey(new Date())) rt = buildRt(); return rt; }
+function getRt() {
+  const date = homeCastDate || new Date();
+  if (!rt || rt.key !== rtKey(date)) rt = buildRt(date);
+  return rt;
+}
 // 案例页各自的法门结果缓存：caseId → {name:{status,comp}}
 const caseCache = {};
 // 案例页判断表单的草稿落盘钩子：切页 / 刷新前调用，避免输入丢失
@@ -524,51 +529,15 @@ function brandMark() {
     '<circle class="bm-dot" cx="24" cy="24" r="2.1"/></svg>';
 }
 
-/* ---------------- 玄学物件背景 · 罗盘（线描，纯 SVG） ---------------- */
-function ambientCompassHTML() {
-  const C = 120;
-  const xy = (r, deg) => {
-    const a = deg * Math.PI / 180;
-    return [(C + r * Math.sin(a)).toFixed(1), (C - r * Math.cos(a)).toFixed(1)];
-  };
-  // 二十四山刻度（每 15°），八干四维四正位（每 45°）加长并着陶土
-  let ticks = '';
-  for (let i = 0; i < 24; i++) {
-    const deg = i * 15, card = i % 3 === 0;
-    const [ox, oy] = xy(107, deg), [ix, iy] = xy(card ? 91 : 98, deg);
-    ticks += '<line class="' + (card ? 'cp-accent' : '') + '" x1="' + ix + '" y1="' + iy +
-      '" x2="' + ox + '" y2="' + oy + '"/>';
-  }
-  // 八卦方位小点
-  let dots = '';
-  for (let i = 0; i < 8; i++) {
-    const [x, y] = xy(77, i * 45);
-    dots += '<circle class="cp-dot" cx="' + x + '" cy="' + y + '" r="1.9"/>';
-  }
-  // 四正十字（天池外 → 内盘）
-  let cross = '';
-  for (let i = 0; i < 4; i++) {
-    const deg = i * 90;
-    const [x1, y1] = xy(51, deg), [x2, y2] = xy(68, deg);
-    cross += '<line class="cp-accent" x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '"/>';
-  }
-  return '<svg viewBox="0 0 240 240" fill="none" stroke="currentColor" aria-hidden="true">' +
-    '<g class="cp-lines">' +
-    '<circle cx="120" cy="120" r="116" stroke-width="2.2"/><circle cx="120" cy="120" r="107" stroke-width="1"/>' +
-    ticks +
-    '<circle cx="120" cy="120" r="85" stroke-width="1"/><circle cx="120" cy="120" r="69" stroke-width="1"/>' +
-    dots + cross +
-    '<circle cx="120" cy="120" r="50" stroke-width="1.8"/>' +
-    '<g class="cp-tai">' +
-    '<circle cx="120" cy="120" r="46" stroke-width="1.6"/>' +
-    '<path d="M120 74 A23 23 0 0 1 120 120 A23 23 0 0 0 120 166" stroke-width="1.5"/>' +
-    '<circle cx="120" cy="97" r="4.6"/><circle cx="120" cy="143" r="4.6"/>' +
-    '</g></g></svg>';
-}
-
 /* ---------------- 大六壬 · 天地式盘 ---------------- */
-function shipanHTML(ke) {
+let _shipanSeq = 0;
+function shipanHTML(ke, opts) {
+  opts = opts || {};
+  const demo = !!opts.demo, compact = !!opts.compact;
+  const animate = opts.animate !== false;
+  const layer = n => ' class="sp-layer" data-layer="' + n + '"';
   const C = 180;
+  const sid = 'sp' + (++_shipanSeq);
   const Z = Lunar.ZHI;
   const off = ((ke.offset % 12) + 12) % 12;
   const rot = ((12 - off) % 12) * 30;
@@ -577,6 +546,37 @@ function shipanHTML(ke) {
     const a = (b - 6) * Math.PI / 6;
     return [(C + r * Math.sin(a)).toFixed(1), (C - r * Math.cos(a)).toFixed(1)];
   };
+  const defs = '<defs>' +
+    '<radialGradient id="' + sid + '-face" cx="36%" cy="28%" r="78%">' +
+      '<stop offset="0" stop-color="var(--plate-face-hi)"/><stop offset=".58" stop-color="var(--plate-face)"/>' +
+      '<stop offset="1" stop-color="var(--plate-face-lo)"/></radialGradient>' +
+    '<linearGradient id="' + sid + '-rim" x1="0%" y1="0%" x2="100%" y2="100%">' +
+      '<stop offset="0" stop-color="var(--plate-rim-hi)"/><stop offset=".32" stop-color="var(--plate-rim)"/>' +
+      '<stop offset=".68" stop-color="var(--plate-rim-lo)"/><stop offset="1" stop-color="var(--plate-rim-hi)"/></linearGradient>' +
+    '<linearGradient id="' + sid + '-edge" x1="18%" y1="0%" x2="82%" y2="100%">' +
+      '<stop offset="0" stop-color="var(--plate-rim-hi)"/><stop offset=".38" stop-color="var(--plate-rim)"/>' +
+      '<stop offset=".72" stop-color="var(--plate-rim-lo)"/><stop offset="1" stop-color="var(--plate-rim)"/></linearGradient>' +
+    '<radialGradient id="' + sid + '-heaven" cx="42%" cy="34%" r="72%">' +
+      '<stop offset="0" stop-color="var(--plate-heaven-hi)" stop-opacity="0"/>' +
+      '<stop offset=".56" stop-color="var(--plate-heaven)" stop-opacity=".08"/>' +
+      '<stop offset=".84" stop-color="var(--plate-heaven)" stop-opacity=".62"/>' +
+      '<stop offset="1" stop-color="var(--plate-heaven-lo)" stop-opacity=".28"/></radialGradient>' +
+    '<radialGradient id="' + sid + '-hub" cx="36%" cy="28%" r="76%">' +
+      '<stop offset="0" stop-color="var(--plate-hub-hi)"/><stop offset="1" stop-color="var(--plate-hub-lo)"/></radialGradient>' +
+    '<filter id="' + sid + '-shadow" x="-30%" y="-30%" width="160%" height="170%">' +
+      '<feDropShadow dx="0" dy="8" stdDeviation="7" flood-color="var(--plate-shadow)" flood-opacity=".34"/></filter>' +
+    '</defs>';
+  let ticks = '', pins = '';
+  for (let i = 0; i < 96; i++) {
+    const major = i % 8 === 0;
+    const [x1, y1] = xy(i / 8, major ? 160 : 165);
+    const [x2, y2] = xy(i / 8, 171);
+    ticks += '<line class="sp-tick' + (major ? ' major' : '') + '" x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '"/>';
+  }
+  [45, 135, 225, 315].forEach(deg => {
+    const [x, y] = xy(deg / 30, 166);
+    pins += '<circle class="sp-pin" cx="' + x + '" cy="' + y + '" r="1.8"/>';
+  });
   // 外盘：地盘十二支（固定）
   let earth = '';
   for (let b = 0; b < 12; b++) {
@@ -627,33 +627,344 @@ function shipanHTML(ke) {
     chips += '<g class="sp-chip ' + main + (ch.length > 1 ? ' two' : '') + '"><circle cx="' + x + '" cy="' + y + '" r="' +
       (ch.length > 1 ? 13 : 11) + '"/><text x="' + x + '" y="' + y + '">' + esc(ch) + '</text></g>';
   });
-  // 四课上神：盘缘小点
-  let lessonDots = '';
+  // 四课上神：盘缘小点；演示模式同时画出上下神连线
+  let lessonLines = '', lessonDots = '';
   ke.lessons.forEach((l, i) => {
     const [x, y] = xy(palaceOf(l.up), 89);
+    const [dx, dy] = xy(palaceOf(l.down), 89);
+    lessonLines += '<line class="sp-link" x1="' + dx + '" y1="' + dy + '" x2="' + x + '" y2="' + y + '"/>';
     lessonDots += '<circle class="sp-ldot" cx="' + x + '" cy="' + y + '" r="2.4"><title>' +
       ['日干课', '干阴课', '日支课', '支阴课'][i] + ' 上神' + Z[l.up] + ' ' + esc(l.upTJ || '') + '</title></circle>';
   });
   const zhanShi = (ke.yueJiang.idx - off + 12) % 12;
+  const guiPalace = ke.guiRen.idx;
+  const lessonStrip = ke.lessons.map((l, i) =>
+    '<div class="lr-lesson-cell"><span>第' + (i + 1) + '课 · ' + esc(l.role || '') + '</span><b>' + Z[l.up] +
+      '<i>' + esc(l.upTJ || '—') + '</i></b><em>下神 ' + Z[l.down] + ' ' + esc(l.downLabel || '') + '</em></div>').join('');
+  const shenSha = [
+    ['驿马', ke.shenSha && ke.shenSha.yima], ['桃花', ke.shenSha && ke.shenSha.taohua],
+    ['华盖', ke.shenSha && ke.shenSha.huagai], ['太岁', ke.shenSha && ke.shenSha.taiSui],
+    ['月建', ke.shenSha && ke.shenSha.yueJian]
+  ].filter(x => x[1]).map(x => esc(x[0]) + ' ' + esc(x[1])).join(' · ');
 
-  return '<div class="shipan-wrap">' +
-    '<svg class="shipan" viewBox="0 0 360 360" role="img" aria-label="大六壬天地盘">' +
-    // 天盘旋转层的扇区/标记保持静止坐标（旋转后神归其宫）
-    '<circle class="sp-r" cx="180" cy="180" r="170"/><circle class="sp-r soft" cx="180" cy="180" r="140"/>' +
-    wedges +
-    '<g class="tp-rot" style="--rot:' + rot + 'deg">' + tian + '</g>' +
-    earth +
-    '<circle class="sp-r soft" cx="180" cy="180" r="86"/>' +
-    lessonDots + chips +
-    // 中枢
-    '<circle class="sp-hub" cx="180" cy="180" r="82"/>' +
-    '<text class="sp-cap" x="180" y="160">月将加时</text>' +
-    '<text class="sp-main" x="180" y="186"><tspan class="clay">' + esc(ke.yueJiang.zhi) + '将</tspan>' +
-    '<tspan class="sp-plus"> 加 </tspan><tspan>' + Z[zhanShi] + '时</tspan></text>' +
-    '<text class="sp-sub" x="180" y="206">' + esc(ke.guiRen.label) + ' · ' + (ke.isFuYin ? '伏吟' : ke.isFanYin ? '返吟' : '移宫') + '</text>' +
+  return '<div class="shipan-wrap' + (demo ? ' sp-demo' : '') + (compact ? ' sp-compact' : '') + (animate ? ' sp-animate' : '') + '"' +
+    ' data-sp-focus="all"' + (demo ? ' data-sp-demo' : '') + '>' +
+    '<div class="shipan-stage" tabindex="0" role="button" aria-describedby="' + sid + '-help" aria-label="操作六壬盘：拖动或方向键旋转，点按或回车切换查看状态">' +
+    '<svg class="shipan" viewBox="0 0 360 360" role="img" aria-label="大六壬六壬盘：月将' + esc(ke.yueJiang.zhi) +
+      '，占时' + esc(Z[zhanShi]) + '，三传' + esc(sc.chu.zhi + sc.zhong.zhi + sc.mo.zhi) + '">' +
+    defs +
+    '<g' + layer(1) + '>' +
+      '<circle class="sp-base-depth" cx="180" cy="191" r="175" fill="url(#' + sid + '-edge)"/>' +
+      '<circle class="sp-base" cx="180" cy="186" r="175"/>' +
+      '<circle class="sp-rim-edge" cx="180" cy="180" r="175" fill="url(#' + sid + '-rim)"/>' +
+      '<circle class="sp-rim-glint" cx="180" cy="180" r="172" transform="rotate(-58 180 180)"/>' +
+      '<circle class="sp-face" cx="180" cy="180" r="160" fill="url(#' + sid + '-face)"/>' +
+      '<circle class="sp-bevel-lo" cx="180" cy="180" r="162"/>' +
+      '<circle class="sp-bevel-hi" cx="180" cy="180" r="157"/>' +
+      ticks + pins +
+      '<circle class="sp-r outer" cx="180" cy="180" r="172"/><circle class="sp-r soft" cx="180" cy="180" r="140"/>' +
+      earth +
+      '<circle class="sp-r soft" cx="180" cy="180" r="86"/>' +
+      '<circle class="sp-hub-depth" cx="180" cy="184" r="82"/>' +
+      '<circle class="sp-hub" cx="180" cy="180" r="82" fill="url(#' + sid + '-hub)"/>' +
+      '<circle class="sp-hub-ring" cx="180" cy="180" r="76"/>' +
+      '<circle class="sp-hub-inner" cx="180" cy="180" r="70"/>' +
+      '<text class="sp-cap" x="180" y="160">月将加时</text>' +
+      '<text class="sp-main" x="180" y="186"><tspan class="clay">' + esc(ke.yueJiang.zhi) + '将</tspan>' +
+      '<tspan class="sp-plus"> 加 </tspan><tspan>' + Z[zhanShi] + '时</tspan></text>' +
+      '<text class="sp-sub" x="180" y="206">' + esc(ke.guiRen.label) + ' · ' + (ke.isFuYin ? '伏吟' : ke.isFanYin ? '返吟' : '移宫') + '</text>' +
+    '</g>' +
+    '<g' + layer(2) + '><g class="tp-rot" style="--rot:' + rot + 'deg">' +
+      '<circle class="sp-heaven-side" cx="180" cy="187" r="139"/>' +
+      '<circle class="sp-heaven-edge" cx="180" cy="184" r="139"/>' +
+      '<circle class="sp-heaven-face" cx="180" cy="180" r="139" fill="url(#' + sid + '-heaven)"/>' +
+      '<circle class="sp-heaven-ring" cx="180" cy="180" r="132"/>' +
+      '<circle class="sp-heaven-glint" cx="180" cy="180" r="136" transform="rotate(-72 180 180)"/>' + tian + '</g></g>' +
+    '<g' + layer(3) + '>' + wedge(guiPalace, 88, 139, 13.5, 'sp-w sp-w-gui') + '</g>' +
+    '<g' + layer(4) + '>' + lessonLines + lessonDots + '</g>' +
+    '<g' + layer(5) + '>' + wedges + chips + '</g>' +
     '</svg>' +
-    '<div class="sp-legend"><span><i class="lg gui"></i>贵人临宫</span><span><i class="lg chu"></i>初传</span>' +
-    '<span><i class="lg zhong"></i>中传</span><span><i class="lg mo"></i>末传</span><span class="lk">虚位为旬空</span></div></div>';
+    '</div>' +
+    '<div class="sp-console"><div class="sp-tools"><button class="sp-tool" type="button" data-sp-view aria-pressed="false">平面视图</button>' +
+      '<button class="sp-tool" type="button" data-sp-reset>重置视角</button>' +
+      '<span class="sp-focus-readout" data-sp-focus-readout aria-live="polite">' + (demo ? '点按切换步骤' : '全盘') + '</span></div>' +
+      '<p class="sp-help" id="' + sid + '-help">拖动旋转 · 点按' + (demo ? '切换步骤' : '切换查看状态') + ' · 方向键微调</p></div>' +
+    (demo ? '<div class="lr-lesson-strip sp-layer" data-layer="4">' + lessonStrip + '</div>' +
+      '<div class="sp-legend sp-layer" data-layer="6"><span><i class="lg gui"></i>贵人临宫</span><span><i class="lg chu"></i>初传</span>' +
+      '<span><i class="lg zhong"></i>中传</span><span><i class="lg mo"></i>末传</span><span class="lk">空亡 ' + esc(kong.map(i => Z[i]).join(' ')) + '</span>' +
+      '<span class="lk">' + esc(shenSha || '本课未列神煞') + '</span></div>' :
+      '<div class="sp-legend"><span><i class="lg gui"></i>贵人临宫</span><span><i class="lg chu"></i>初传</span>' +
+      '<span><i class="lg zhong"></i>中传</span><span><i class="lg mo"></i>末传</span><span class="lk">虚位为旬空</span></div>') +
+    '</div>';
+}
+
+/* ---------------- 大六壬盘 · 直接操作 ---------------- */
+const SP_FOCUS = [
+  { key: 'all', label: '全盘', title: '总览天地盘、天将、四课与三传' },
+  { key: 'plate', label: '天地盘', title: '地盘固定，天盘随月将加占时旋转' },
+  { key: 'gui', label: '天将', title: '查看昼夜贵人落宫' },
+  { key: 'lessons', label: '四课', title: '查看日干、干阴、日支、支阴四课' },
+  { key: 'san', label: '三传', title: '查看初传、中传、末传' }
+];
+let _spDrag = null;
+function spAngle(wrap, name, fallback) {
+  const value = parseFloat(getComputedStyle(wrap).getPropertyValue(name));
+  return Number.isFinite(value) ? value : fallback;
+}
+function spSyncViewButton(wrap) {
+  const flat = wrap.classList.contains('sp-flat');
+  const btn = wrap.querySelector('[data-sp-view]');
+  if (!btn) return;
+  btn.textContent = flat ? '立体视图' : '平面视图';
+  btn.setAttribute('aria-pressed', String(flat));
+}
+function spSetFlat(wrap, flat) {
+  wrap.classList.toggle('sp-flat', flat);
+  spSyncViewButton(wrap);
+}
+function spResetView(wrap) {
+  wrap.classList.remove('sp-flat');
+  wrap.style.removeProperty('--plate-tilt-x');
+  wrap.style.removeProperty('--plate-tilt-z');
+  spSyncViewButton(wrap);
+}
+function spSetFocus(wrap, key) {
+  const item = SP_FOCUS.find(x => x.key === key) || SP_FOCUS[0];
+  wrap.dataset.spFocus = item.key;
+  const readout = wrap.querySelector('[data-sp-focus-readout]');
+  if (readout) { readout.textContent = item.label; readout.title = item.title; }
+}
+function spCycleFocus(wrap) {
+  const index = SP_FOCUS.findIndex(x => x.key === wrap.dataset.spFocus);
+  spSetFocus(wrap, SP_FOCUS[(index + 1) % SP_FOCUS.length].key);
+}
+function spTapPlate(wrap) {
+  if (!wrap) return;
+  if (wrap.hasAttribute('data-sp-demo') && _lrDemo && _lrDemo.root.contains(wrap)) {
+    pauseLiuRenDemo();
+    renderLiuRenStep(_lrDemo, _lrDemo.step >= 6 ? 1 : _lrDemo.step + 1);
+    return;
+  }
+  spCycleFocus(wrap);
+}
+function spNudge(wrap, dx, dy) {
+  const flat = wrap.classList.contains('sp-flat');
+  const x = flat ? spAngle(wrap, '--plate-tilt-x', 9) : Math.max(-55, Math.min(55, spAngle(wrap, '--plate-tilt-x', 9) - dy));
+  const z = spAngle(wrap, '--plate-tilt-z', -3) + dx;
+  wrap.style.setProperty('--plate-tilt-x', x + 'deg');
+  wrap.style.setProperty('--plate-tilt-z', z + 'deg');
+}
+document.addEventListener('pointerdown', e => {
+  const stage = e.target.closest && e.target.closest('.shipan-stage');
+  if (!stage || e.button !== 0) return;
+  const wrap = stage.closest('.shipan-wrap');
+  if (!wrap) return;
+  if (wrap.hasAttribute('data-sp-demo') && _lrDemo && _lrDemo.root.contains(wrap)) pauseLiuRenDemo();
+  _spDrag = {
+    pointerId: e.pointerId, stage, wrap, x: e.clientX, y: e.clientY, moved: false,
+    tiltX: spAngle(wrap, '--plate-tilt-x', 9), tiltZ: spAngle(wrap, '--plate-tilt-z', -3)
+  };
+  wrap.classList.add('sp-dragging');
+  try { stage.setPointerCapture(e.pointerId); } catch (_) {}
+  stage.focus({ preventScroll: true });
+  e.preventDefault();
+}, { passive: false });
+document.addEventListener('pointermove', e => {
+  if (!_spDrag || e.pointerId !== _spDrag.pointerId) return;
+  const dx = e.clientX - _spDrag.x, dy = e.clientY - _spDrag.y;
+  if (Math.hypot(dx, dy) > 4) _spDrag.moved = true;
+  const z = _spDrag.tiltZ + dx * .35;
+  const x = _spDrag.wrap.classList.contains('sp-flat') ? _spDrag.tiltX :
+    Math.max(-55, Math.min(55, _spDrag.tiltX - dy * .25));
+  _spDrag.wrap.style.setProperty('--plate-tilt-x', x + 'deg');
+  _spDrag.wrap.style.setProperty('--plate-tilt-z', z + 'deg');
+  e.preventDefault();
+}, { passive: false });
+function spEndDrag(e, tap) {
+  if (!_spDrag || e.pointerId !== _spDrag.pointerId) return;
+  const drag = _spDrag;
+  _spDrag = null;
+  drag.wrap.classList.remove('sp-dragging');
+  try { drag.stage.releasePointerCapture(e.pointerId); } catch (_) {}
+  if (tap && !drag.moved) spTapPlate(drag.wrap);
+}
+document.addEventListener('pointerup', e => spEndDrag(e, true));
+document.addEventListener('pointercancel', e => spEndDrag(e, false));
+document.addEventListener('click', e => {
+  const wrap = e.target.closest && e.target.closest('.shipan-wrap');
+  if (!wrap) return;
+  if (e.target.closest('[data-sp-view]')) { spSetFlat(wrap, !wrap.classList.contains('sp-flat')); return; }
+  if (e.target.closest('[data-sp-reset]')) { spResetView(wrap); return; }
+  if (e.detail === 0 && e.target.closest('.shipan-stage')) spTapPlate(wrap);
+});
+document.addEventListener('keydown', e => {
+  const stage = e.target.closest && e.target.closest('.shipan-stage');
+  if (!stage) return;
+  const wrap = stage.closest('.shipan-wrap');
+  if (wrap.hasAttribute('data-sp-demo') && _lrDemo && _lrDemo.root.contains(wrap)) pauseLiuRenDemo();
+  const step = e.shiftKey ? 15 : 5;
+  let handled = true;
+  if (e.key === 'ArrowLeft') spNudge(wrap, -step, 0);
+  else if (e.key === 'ArrowRight') spNudge(wrap, step, 0);
+  else if (e.key === 'ArrowUp') spNudge(wrap, 0, -step);
+  else if (e.key === 'ArrowDown') spNudge(wrap, 0, step);
+  else if (e.key === 'Enter' || e.key === ' ') spTapPlate(wrap);
+  else if (e.key.toLowerCase() === 'f') spSetFlat(wrap, !wrap.classList.contains('sp-flat'));
+  else if (e.key.toLowerCase() === 'r') spResetView(wrap);
+  else handled = false;
+  if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
+});
+
+/* ---------------- 大六壬 · 分步排盘演示 ---------------- */
+let _lrDemo = null;
+function liurenDemoSteps(comp) {
+  const ke = comp.ke, Z = Lunar.ZHI;
+  const bz = ke.baZi;
+  const lessons = ke.lessons.map((l, i) =>
+    '<div class="lr-step-lesson"><span>第' + (i + 1) + '课</span><b>' + Z[l.up] + ' ' + esc(l.upTJ || '—') + '</b><em>下神 ' + Z[l.down] + ' ' + esc(l.downLabel || '') + '</em></div>').join('');
+  const transmissions = [ke.sanChuan.chu, ke.sanChuan.zhong, ke.sanChuan.mo].map((t, i) =>
+    '<div class="lr-step-trans"><span>' + ['初传', '中传', '末传'][i] + '</span><b>' + t.zhi + '</b><em>' + esc(t.tj || '—') + ' · ' + esc(t.wx || '—') + '</em></div>').join('');
+  const shenSha = [
+    ['驿马', ke.shenSha && ke.shenSha.yima], ['桃花', ke.shenSha && ke.shenSha.taohua],
+    ['华盖', ke.shenSha && ke.shenSha.huagai], ['太岁', ke.shenSha && ke.shenSha.taiSui],
+    ['月建', ke.shenSha && ke.shenSha.yueJian]
+  ].filter(x => x[1]).map(x => '<span>' + esc(x[0]) + ' <b>' + esc(x[1]) + '</b></span>').join('');
+  return [
+    {
+      title: '先定起盘时间', tag: '定时',
+      body: '<p>六壬盘不是固定图案。公历时间决定四柱、月将与占时，时间变了，天地盘、四课和三传都会跟着重排。</p>' +
+        '<div class="lr-step-metrics"><span>公历<b>' + esc(fmtDT(new Date(comp.date))) + '</b></span><span>四柱<b>' + esc(bz.year.gz + ' ' + bz.month.gz + ' ' + bz.day.gz + ' ' + bz.hour.gz) + '</b></span></div>'
+    },
+    {
+      title: '月将加到占时上', tag: '天地盘',
+      body: '<p>地盘十二支固定不动；把月将加到占时所在宫位，天盘随之转位。盘面显示的是天地盘相差 <b>' + ke.offset + ' 宫</b>。</p>' +
+        '<div class="lr-step-metrics"><span>月将<b>' + esc(ke.yueJiang.zhi + '（' + ke.yueJiang.wx + '）') + '</b></span><span>占时<b>' + esc(ke.zhanShi.zhi + '（' + ke.zhanShi.wx + '）') + '</b></span><span>盘式<b>' + (ke.isFuYin ? '伏吟' : ke.isFanYin ? '返吟' : '移宫') + '</b></span></div>'
+    },
+    {
+      title: '昼夜贵人落宫', tag: '天将',
+      body: '<p>按日干起贵人，再依据昼夜顺逆布置十二天将。朱砂标记的是贵人所在地支，乘神为 <b>' + esc(ke.guiRen.chengShen) + '</b>。</p>' +
+        '<div class="lr-step-metrics"><span>日干<b>' + esc(ke.dayGan) + '</b></span><span>贵人<b>' + esc(ke.guiRen.label + ' · ' + ke.guiRen.zhi) + '</b></span><span>乘神<b>' + esc(ke.guiRen.chengShen) + '</b></span></div>'
+    },
+    {
+      title: '从天地盘取出四课', tag: '四课',
+      body: '<p>第一课取日干，第二课取干阴，第三课取日支，第四课取支阴。每课都以下神为定位，上神为天盘所临。</p>' +
+        '<div class="lr-step-lessons">' + lessons + '</div>'
+    },
+    {
+      title: '贼克取传，连成三传', tag: '三传',
+      body: '<p>本课以 <b>' + esc(ke.sanChuan.method) + '</b> 发用。初传是起点，中传是过程，末传是收束；三支连同天将一起读。</p>' +
+        '<div class="lr-step-transmissions">' + transmissions + '</div>'
+    },
+    {
+      title: '最后看空亡与课体', tag: '收盘',
+      body: '<p>旬空所在宫位以虚位表示。课体、神煞与三传合并，才构成这张盘的完整线索。</p>' +
+        '<div class="lr-step-metrics"><span>空亡<b>' + esc(ke.kongWang.map(i => Z[i]).join(' ')) + '</b></span><span>课体<b>' + esc(ke.geju && ke.geju.length ? ke.geju.join('、') : '—') + '</b></span></div>' +
+        '<div class="lr-step-shensha">' + (shenSha || '<span>本课未列神煞</span>') + '</div>'
+    }
+  ];
+}
+function renderLiuRenStep(state, step) {
+  const item = state.steps[step - 1];
+  state.step = step;
+  state.root.dataset.step = String(step);
+  $$('.sp-layer', state.root).forEach(el => el.classList.toggle('is-visible', Number(el.dataset.layer) <= step));
+  const svg = $('.shipan', state.root);
+  if (svg) svg.setAttribute('class', step >= 2 ? 'shipan is-spun' : 'shipan');
+  const article = $('#lrDemoArticle');
+  if (article) {
+    article.innerHTML = '<div class="lr-step-kicker">' + String(step).padStart(2, '0') + ' / 06 · ' + esc(item.tag) + '</div>' +
+      '<h3>' + esc(item.title) + '</h3><div class="lr-step-body">' + item.body + '</div>';
+    article.classList.remove('step-in');
+    void article.offsetWidth;
+    article.classList.add('step-in');
+  }
+  $$('[data-lr-step]', state.root).forEach(btn => {
+    const active = Number(btn.dataset.lrStep) === step;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-current', active ? 'step' : 'false');
+  });
+  const prev = $('#lrDemoPrev'), next = $('#lrDemoNext'), play = $('#lrDemoPlay');
+  if (prev) prev.disabled = step === 1;
+  if (next) { next.disabled = step === 6; next.textContent = step === 6 ? '已完成' : '下一步 →'; }
+  if (play) {
+    play.textContent = step === 6 ? (state.playing ? '暂停' : '重新演示') : (state.playing ? '暂停' : '自动演示');
+    play.setAttribute('aria-pressed', state.playing ? 'true' : 'false');
+  }
+  const progress = $('#lrDemoProgress');
+  if (progress) progress.style.setProperty('--lr-progress', (step / 6 * 100) + '%');
+}
+function pauseLiuRenDemo() {
+  if (!_lrDemo) return;
+  clearTimeout(_lrDemo.timer);
+  _lrDemo.timer = null;
+  _lrDemo.playing = false;
+  renderLiuRenStep(_lrDemo, _lrDemo.step);
+}
+function playLiuRenDemo(restart) {
+  if (!_lrDemo) return;
+  const state = _lrDemo;
+  if (state.reduced) {
+    renderLiuRenStep(state, 6);
+    return;
+  }
+  clearTimeout(state.timer);
+  if (restart || state.step === 6) renderLiuRenStep(state, 1);
+  state.playing = true;
+  renderLiuRenStep(state, state.step);
+  const tick = () => {
+    if (!state.playing || !_lrDemo) return;
+    if (state.step >= 6) { state.playing = false; renderLiuRenStep(state, 6); return; }
+    renderLiuRenStep(state, state.step + 1);
+    state.timer = setTimeout(tick, 2800);
+  };
+  state.timer = setTimeout(tick, 2800);
+}
+function closeLiuRenDemo() {
+  if (!_lrDemo) return;
+  const state = _lrDemo;
+  clearTimeout(state.timer);
+  _lrDemo = null;
+  state.root.classList.remove('show', 'lr-open');
+  state.root.innerHTML = '';
+  if (state.returnFocus && document.contains(state.returnFocus)) state.returnFocus.focus();
+}
+function openLiuRenDemo(comp) {
+  if (!comp || !comp.ke) { toast('这张盘还没有可用的大六壬结果'); return; }
+  closeLiuRenDemo();
+  const root = $('#modalRoot');
+  const returnFocus = document.activeElement;
+  const steps = liurenDemoSteps(comp);
+  const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  root.classList.add('show', 'lr-open');
+  root.innerHTML = '<div class="lr-demo" role="dialog" aria-modal="true" aria-labelledby="lrDemoTitle" data-step="1">' +
+    '<header class="lr-demo-head"><div><span class="lr-demo-kicker">DA LIU REN / 排盘演示</span><h2 id="lrDemoTitle">一张六壬盘，如何随时间排出来</h2></div>' +
+    '<button class="lr-demo-close" id="lrDemoClose" type="button" aria-label="关闭排盘演示">×</button></header>' +
+    '<div class="lr-demo-grid"><section class="lr-demo-plate" aria-label="六壬盘动画">' +
+    '<div class="lr-demo-plate-head"><span>天地盘 · 实时推演</span><b>' + esc(fmtDT(new Date(comp.date))) + '</b></div>' +
+    shipanHTML(comp.ke, { demo: true, animate: !reduced }) + '</section>' +
+    '<section class="lr-demo-story"><div class="lr-demo-progress" id="lrDemoProgress"></div>' +
+    '<nav class="lr-demo-tabs" aria-label="排盘步骤">' + steps.map((s, i) =>
+      '<button type="button" data-lr-step="' + (i + 1) + '" aria-current="false"><b>' + String(i + 1).padStart(2, '0') + '</b><span>' + esc(s.tag) + '</span></button>').join('') + '</nav>' +
+    '<article id="lrDemoArticle" class="lr-demo-article" aria-live="polite"></article>' +
+    '<div class="lr-demo-controls"><button class="btn ghost" id="lrDemoPrev" type="button">← 上一步</button>' +
+    '<button class="btn ghost" id="lrDemoPlay" type="button" aria-pressed="false">自动演示</button>' +
+    '<button class="btn primary" id="lrDemoNext" type="button">下一步 →</button></div>' +
+    '<p class="lr-demo-note">动画演示的是排盘顺序，不是吉凶结论。你可以随时暂停、跳步或重播。</p>' +
+    '</section></div></div>';
+  const state = { root, steps, step: 1, playing: false, timer: null, reduced, returnFocus };
+  _lrDemo = state;
+  $('#lrDemoClose').onclick = closeLiuRenDemo;
+  $('#lrDemoPrev').onclick = () => { pauseLiuRenDemo(); renderLiuRenStep(state, Math.max(1, state.step - 1)); };
+  $('#lrDemoNext').onclick = () => { pauseLiuRenDemo(); renderLiuRenStep(state, Math.min(6, state.step + 1)); };
+  $('#lrDemoPlay').onclick = () => {
+    if (state.playing) pauseLiuRenDemo();
+    else playLiuRenDemo(state.step === 6);
+  };
+  $$('[data-lr-step]', root).forEach(btn => { btn.onclick = () => { pauseLiuRenDemo(); renderLiuRenStep(state, Number(btn.dataset.lrStep)); }; });
+  root.onclick = e => { if (e.target === root) closeLiuRenDemo(); };
+  renderLiuRenStep(state, reduced ? 6 : 1);
+  if (!reduced) playLiuRenDemo(false);
+  $('#lrDemoClose').focus();
 }
 
 /* ---------------- 梅花易数 · 三卦联动 ---------------- */
@@ -724,51 +1035,7 @@ function qcardInputsHTML(card) {
     esc(card && card[k] || '') + '" placeholder="' + esc(ph) + '"></label>').join('');
 }
 
-let _compassInstance = null;
-let _compassDispose = null;
-function destroyCompass() {
-  if (_compassDispose) { _compassDispose(); _compassDispose = null; }
-  _compassInstance = null;
-  if (window.__compass) delete window.__compass;
-}
-function showCompassFallback(mount) {
-  const canvas = mount.querySelector('.compass-canvas');
-  if (canvas) canvas.remove();
-  mount.classList.add('is-fallback');
-  const state = $('#compassState');
-  if (state) state.textContent = '2D FALLBACK';
-}
-function mountHomeCompass() {
-  const mount = $('#compassMount');
-  if (!mount) return;
-  const spinBtn = $('#compassSpin');
-  const resetBtn = $('#compassReset');
-  mount.classList.remove('is-ready', 'is-fallback');
-  if (spinBtn) spinBtn.disabled = true;
-  if (resetBtn) resetBtn.disabled = true;
-  let loader;
-  try { loader = import('./compass3d.js'); }
-  catch (_) { showCompassFallback(mount); return; }
-  loader.then(({ mountCompass }) => {
-    if (!mount.isConnected) return;
-    const inst = mountCompass(mount);
-    if (!inst) { showCompassFallback(mount); return; }
-    _compassInstance = inst;
-    _compassDispose = inst.destroy;
-    window.__compass = inst;
-    mount.classList.add('is-ready');
-    if (spinBtn) spinBtn.disabled = false;
-    if (resetBtn) resetBtn.disabled = false;
-    const state = $('#compassState');
-    if (state) state.textContent = inst.getStats().webgl2 ? 'WEBGL2 / LIVE' : 'WEBGL / LIVE';
-  }).catch(err => {
-    if (!err || err.code !== 'ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING') console.warn('[xj] 三维罗盘加载失败，使用二维降级', err);
-    showCompassFallback(mount);
-  });
-}
-
 function renderHome() {
-  destroyCompass();
   qtypeSel = '其他'; // 每次重绘首页都重置：上一次选的问题类型不该带到下一次
   const r = getRt();
   const cases = listCases();
@@ -782,16 +1049,12 @@ function renderHome() {
       '<h1 class="home-h1">把问题想清楚，<br><span>把判断留下来。</span></h1>' +
       '<p class="home-sub">写下来，先看清选项与期限；起一课，得到一个<b>有出处</b>的传统视角；然后留下你自己的判断，过些天回来对照。</p>' +
     '</div>' +
-    '<section class="hero-instrument" aria-label="三维交互罗盘">' +
-      '<div class="instrument-head"><span><i></i>LIVE COMPASS</span><span id="compassState">INITIALIZING</span></div>' +
-      '<div id="compassMount" class="compass-mount" tabindex="0" role="group" aria-label="三维罗盘，可拖动或使用左右方向键旋转">' +
-        '<div class="compass-fallback" aria-hidden="true">' + ambientCompassHTML() + '</div>' +
-        '<div class="compass-loading" aria-hidden="true"><span></span>CALIBRATING</div>' +
-      '</div>' +
-      '<div class="instrument-foot"><span>拖动旋转 · 方向键微调</span><div class="instrument-actions">' +
-        '<button class="instrument-btn" id="compassSpin" type="button">SPIN</button>' +
-        '<button class="instrument-btn" id="compassReset" type="button">RESET</button>' +
-      '</div></div>' +
+    '<section class="hero-instrument lr-instrument" aria-label="随时间变化的大六壬六壬盘">' +
+      '<div class="instrument-head"><span><i></i>LIUREN / 六壬实盘</span><span id="lrState">' + (homeCastDate ? '指定时刻' : '此刻同步') + '</span></div>' +
+      '<div class="lr-home-plate">' + shipanHTML(r.dl.ke, { compact: true, animate: false }) + '</div>' +
+      '<div class="instrument-foot lr-instrument-foot"><label class="lr-time-label" for="rtInput"><span>起盘时间</span>' +
+        '<input type="datetime-local" id="rtInput" value="' + esc(fmtLocalInput(homeCastDate || r.date)) + '" step="60"></label>' +
+        '<button class="instrument-btn" id="lrNowBtn" type="button">回到此刻</button></div>' +
     '</section>' +
   '</section>';
 
@@ -845,7 +1108,7 @@ function renderHome() {
   }
 
   // 此刻天时：保留它的美，但明确降为背景，不针对用户的问题
-  h += '<section class="now-sec"><div class="now-head"><h3>此刻天时</h3><span>背景参考 · 不针对你的问题</span></div>';
+  h += '<section class="now-sec"><div class="now-head"><h3>' + (homeCastDate ? '指定时刻天时' : '此刻天时') + '</h3><span>背景参考 · 不针对你的问题</span></div>';
   h += '<div class="now-meta"><div class="now-gz">' +
     gzSpan(r.bz.year.gz) + '<span class="sep">·</span>' + gzSpan(r.bz.month.gz) + '<span class="sep">·</span>' +
     gzSpan(r.bz.day.gz) + gzSpan(r.bz.hour.gz) + '</div>';
@@ -893,7 +1156,6 @@ function renderHome() {
   bindHome();
   bindRtChat();
   if (window.Fx) Fx.enhance(view);
-  mountHomeCompass();
 }
 function gzSpan(g) { return '<span style="font-family:var(--serif);letter-spacing:.06em">' + esc(g) + '</span>'; }
 function nc(k, v) { return '<span class="nc"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + '</span></span>'; }
@@ -909,6 +1171,24 @@ function bindHome() {
   const qcard = $('#qcard');
   const toggle = $('#cardToggle');
 
+  const rtInput = $('#rtInput');
+  if (rtInput) rtInput.onchange = () => {
+    const next = new Date(rtInput.value);
+    if (isNaN(next.getTime())) { toast('请选择有效的起盘时间'); return; }
+    const snap = snapshotHome();
+    homeCastDate = next;
+    rt = null;
+    renderHome();
+    restoreHome(snap);
+  };
+  const lrNow = $('#lrNowBtn');
+  if (lrNow) lrNow.onclick = () => {
+    const snap = snapshotHome();
+    homeCastDate = null;
+    rt = null;
+    renderHome();
+    restoreHome(snap);
+  };
   // chip 选择
   $$('#qChips .chip').forEach(c => c.onclick = () => {
     $$('#qChips .chip').forEach(x => x.classList.remove('on'));
@@ -946,15 +1226,18 @@ function bindHome() {
     const text = input.value.trim();
     if (!text) { input.focus(); toast('先写一句你想问的事'); return; }
     const card = collectCard();
+    const r = getRt();
+    const castAt = homeCastDate || r.date || new Date();
     const c = {
       id: uid(), title: text.length > 28 ? text.slice(0, 28) + '…' : text,
-      desc: text, qType: qtypeSel, createdAt: new Date().toISOString(),
+      desc: text, qType: qtypeSel, castAt: castAt.toISOString(), createdAt: new Date().toISOString(),
       card, plan: XD.blankPlan(), review: XD.blankReview(),
       reviewed: false, reviewNote: '', reviewAt: null
     };
     saveCase(c);
     renderRecent();
     location.hash = '#/case/' + c.id;
+    if (r.current === '大六壬') setTimeout(() => openLiuRenDemo(getRt().dl), 180);
     toast(XD.cardFilled(card) >= 2 ? '已建档：问题卡 + 盘面，记得回来复盘' : '已起课，存入你的档案');
   };
   $('#askSend').onclick = doAsk;
@@ -1030,9 +1313,13 @@ function paintCapsules() {
 /* ---------------- 视图：案例读盘 ----------------
    结果页刻意拆三层：事实（算法算出了什么，可核对）/ 传统解释（这套体系为什么这么看）
    / 反思（你手里还有哪些现实材料）。用户最容易把三层揉成一句"结论"，拆开才不误读。 */
+function caseCastDate(c) {
+  const d = new Date(c.castAt || c.createdAt);
+  return isNaN(d.getTime()) ? new Date(c.createdAt) : d;
+}
 function factsOf(name, comp, c) {
   const out = [];
-  const d = new Date(c.createdAt);
+  const d = caseCastDate(c);
   out.push(['起课', fmtDT(d)]);
   try {
     const bz = Lunar.getBaZi(d);
@@ -1153,9 +1440,9 @@ function renderCase(id) {
   _flushPlan = null;
   const c = getCase(id);
   if (!c) { renderNotFound(); return; }
-  if (!caseCache[id]) caseCache[id] = { '大六壬': { status: 'ready', comp: computeDL(new Date(c.createdAt), c.qType) }, current: '大六壬' };
+  const date = caseCastDate(c);
+  if (!caseCache[id]) caseCache[id] = { '大六壬': { status: 'ready', comp: computeDL(date, c.qType) }, current: '大六壬' };
   const cache = caseCache[id];
-  const date = new Date(c.createdAt);
   const ds = XD.dueState(c);
   const major = XD.topicHint(c.desc);
 
@@ -1210,6 +1497,7 @@ function renderCase(id) {
   // 我的判断 / 复盘
   h += planViewHTML(c);
   h += '<div class="read-actions">' +
+    (cache.current === '大六壬' ? '<button class="btn ghost" id="btnLiuRenDemo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="m10 8 6 4-6 4z"/></svg>演示排盘</button>' : '') +
     '<button class="btn ghost" id="btnAskCase" aria-expanded="false" aria-controls="caseAsk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a8 8 0 1 1-3.2-6.4"/><path d="M8 11h8M8 15h5"/></svg>问这一课</button>' +
     '<button class="btn ghost" id="btnReview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>' + (XD.isReviewed(c) ? '修改复盘' : '现在复盘') + '</button>' +
     '<button class="btn ghost" id="btnCopyCase"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg>复制摘要</button>' +
@@ -1252,6 +1540,8 @@ function renderCase(id) {
   $$('[data-plan]').forEach(el => el.addEventListener('blur', flushPlan));
   const planSave = $('#planSave');
   if (planSave) planSave.onclick = () => { flushPlan(); renderCase(id); toast('已记下你的判断'); };
+  const lrDemoBtn = $('#btnLiuRenDemo');
+  if (lrDemoBtn) lrDemoBtn.onclick = () => openLiuRenDemo(cache['大六壬'].comp);
   $('#btnReview').onclick = () => { flushPlan(); reviewModal(c); };
   const askBtn = $('#btnAskCase');
   if (askBtn) askBtn.onclick = () => {
@@ -1309,7 +1599,7 @@ async function switchCaseMethod(id, name) {
     o.status = 'loading'; renderCase(id);
     const ok = await ensureVendor(name);
     if (!ok) { o.status = 'idle'; toast(name + ' 排盘库加载失败'); renderCase(id); return; }
-    try { o.comp = await computeMethod(name, new Date(c.createdAt), c.qType); o.status = 'ready'; }
+    try { o.comp = await computeMethod(name, caseCastDate(c), c.qType); o.status = 'ready'; }
     catch (e) { o.status = 'error'; renderCase(id); return; }
   }
   cache.current = name;
@@ -1344,7 +1634,7 @@ function buildCaseSystem(c, cache) {
   ].join('\n');
   let ctx = '\n\n# 问事记录\n';
   ctx += '问题：' + c.desc + '\n';
-  ctx += '问题类型：' + c.qType + '　起课时间：' + fmtDT(new Date(c.createdAt)) + '\n';
+  ctx += '问题类型：' + c.qType + '　起课时间：' + fmtDT(caseCastDate(c)) + '\n';
   const name = cache.current;
   const cur = name === '大六壬' ? cache['大六壬'].comp : (cache[name] && cache[name].comp);
   if (cur) {
@@ -3382,12 +3672,12 @@ function applyTheme() {
   document.documentElement.style.colorScheme = settings.theme;
   $('#themeLabel').textContent = settings.theme === 'dark' ? '浅色模式' : '深色模式';
   const meta = document.querySelector('meta[name=theme-color]');
-  if (meta) meta.content = settings.theme === 'dark' ? '#080a09' : '#f4f5f1';
+  if (meta) meta.content = settings.theme === 'dark' ? '#101923' : '#f2eee6';
 }
 
 /* ---------------- 路由 ---------------- */
 function route() {
-  destroyCompass();
+  closeLiuRenDemo();
   // 离开案例页前先落盘判断草稿（切页也会丢输入）
   if (_flushPlan) { const f = _flushPlan; _flushPlan = null; f(); }
   closeBoard();
@@ -3431,8 +3721,6 @@ function snapshotHome() {
     snap.card = {};
     $$('[data-qc]', qcard).forEach(i => { snap.card[i.dataset.qc] = i.value; });
   }
-  const rti = $('#rtInput');
-  if (rti) snap.rt = rti.value;
   return snap;
 }
 function restoreHome(snap) {
@@ -3454,8 +3742,6 @@ function restoreHome(snap) {
       if (tg) { tg.setAttribute('aria-expanded', 'true'); tg.classList.add('on'); }
     }
   }
-  const rti = $('#rtInput');
-  if (rti && snap.rt) { rti.value = snap.rt; rti.dispatchEvent(new Event('input')); }
 }
 function tickClock() {
   const d = new Date();
@@ -3464,7 +3750,7 @@ function tickClock() {
 let clockTimer = setInterval(() => {
   tickClock();
   // 跨时辰自动刷新此刻课（仅当停留在时课页）
-  if (rt && rt.key !== rtKey(new Date()) && (location.hash === '#/home' || !location.hash)) {
+  if (!homeCastDate && rt && rt.key !== rtKey(new Date()) && (location.hash === '#/home' || !location.hash)) {
     const keep = snapshotHome();
     rt = null; renderHome();
     restoreHome(keep);
@@ -3473,6 +3759,22 @@ let clockTimer = setInterval(() => {
 
 /* ---------------- 快捷键 & 全局 ---------------- */
 document.addEventListener('keydown', e => {
+  if (_lrDemo) {
+    if (e.key === 'Escape') { e.preventDefault(); closeLiuRenDemo(); return; }
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault(); pauseLiuRenDemo();
+      renderLiuRenStep(_lrDemo, Math.max(1, Math.min(6, _lrDemo.step + (e.key === 'ArrowRight' ? 1 : -1))));
+      return;
+    }
+    if (e.key === 'Tab') {
+      const items = $$('button:not([disabled])', _lrDemo.root);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+    return;
+  }
   if (e.key === 'Escape') {
     if ($('#modalRoot').classList.contains('show')) { $('#modalRoot').classList.remove('show'); $('#modalRoot').innerHTML = ''; }
     else if (app.classList.contains('board-open')) closeBoard();
@@ -3510,8 +3812,6 @@ document.addEventListener('click', e => {
   }
   const b = e.target.closest('[data-replay]');
   if (b) replayLiuYao(b);
-  if (e.target.closest('#compassSpin') && _compassInstance) _compassInstance.spin();
-  if (e.target.closest('#compassReset') && _compassInstance) _compassInstance.reset();
 });
 $('#nav').addEventListener('click', e => {
   const b = e.target.closest('.nav-item');
@@ -3548,34 +3848,20 @@ window.addEventListener('resize', () => {
 });
 window.addEventListener('hashchange', route);
 // 刷新/关页前把判断草稿落盘（blur 不一定来得及触发）
-window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); destroyCompass(); });
+window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); closeLiuRenDemo(); });
 
-/* ---------------- 玄学背景交互：磁针追鼠标 / 铜钱 3D 倾摆可拨 / 景深视差 ---------------- */
+/* ---------------- 玄学背景交互：铜钱倾摆 / 景深视差 ---------------- */
 function ambientFX() {
   const fine = window.matchMedia && window.matchMedia('(hover:hover) and (pointer:fine)').matches;
   const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const compass = $('#ambCompass');
-  if (!compass) return;
-
-  // 天池磁针：朱砂/素白双色，独立于慢转刻盘，实时指向光标
-  const needle = document.createElement('div');
-  needle.className = 'amb-needle';
-  needle.innerHTML = '<svg viewBox="0 0 240 240" aria-hidden="true">' +
-    '<line x1="120" y1="44" x2="120" y2="196" stroke-width="1.4" stroke="currentColor" stroke-dasharray="132 8 108" stroke-linecap="round" opacity=".55"/>' +
-    '<path d="M120 40 L114.6 120 L120 132 L125.4 120 Z" fill="currentColor" opacity=".65"/>' +
-    '<circle cx="120" cy="120" r="4.6" fill="none" stroke="currentColor" stroke-width="1.6" opacity=".7"/>' +
-    '<circle cx="120" cy="120" r="1.6" fill="currentColor" opacity=".7"/></svg>';
-  compass.appendChild(needle);
-
   const coins = [...document.querySelectorAll('.amb-coin')];
   const yaos = [...document.querySelectorAll('.amb-yao')];
   coins.forEach(c => { c.style.pointerEvents = 'auto'; c.style.cursor = 'pointer'; });
 
-  if (!fine || reduced) return; // 无精鼠标或减弱动效：只保留磁针位与慢转，不做视差
+  if (!fine || reduced) return; // 无精鼠标或减弱动效：不做视差
 
   // 视差景深系数（位移 px / 倾摆 deg），物件越"远"动得越少
   const DEPTH = [
-    { el: compass, dx: 16, dy: 12, tx: 0, ty: 0 },
     { el: coins[0], dx: -20, dy: -13, tx: 9, ty: 13 },
     { el: coins[1], dx: -13, dy: -9, tx: 7, ty: 10 },
     { el: coins[2], dx: -17, dy: -11, tx: 8, ty: 12 },
@@ -3583,28 +3869,18 @@ function ambientFX() {
     { el: yaos[1], dx: -21, dy: -14, tx: 0, ty: 0 }
   ].filter(d => d.el);
 
-  let tx = 0, ty = 0, cx = 0, cy = 0, ang = 0, angT = 0;
+  let tx = 0, ty = 0, cx = 0, cy = 0;
   let raf = 0, lastMove = 0, running = false;
 
   function frame() {
     cx += (tx - cx) * .1; cy += (ty - cy) * .1;
-    // 磁针走最短弧（跨 ±180° 边界不绕远）
-    let da = angT - ang;
-    while (da > 180) da -= 360;
-    while (da < -180) da += 360;
-    ang += da * .12;
     for (const d of DEPTH) {
       d.el.style.setProperty('--dx', (cx * d.dx).toFixed(2) + 'px');
       d.el.style.setProperty('--dy', (cy * d.dy).toFixed(2) + 'px');
       if (d.tx) d.el.style.setProperty('--tx', (cy * d.tx).toFixed(2) + 'deg');
       if (d.ty) d.el.style.setProperty('--ty', (cx * d.ty).toFixed(2) + 'deg');
     }
-    compass.style.setProperty('--nrot', ang.toFixed(2) + 'deg');
-    const idle = Date.now() - lastMove > 2400;
-    let rest = angT - ang;
-    while (rest > 180) rest -= 360;
-    while (rest < -180) rest += 360;
-    if (idle && Math.abs(cx) < .002 && Math.abs(cy) < .002 && Math.abs(rest) < .4) {
+    if (Date.now() - lastMove > 2400 && Math.abs(cx) < .002 && Math.abs(cy) < .002) {
       raf = 0; running = false; return;
     }
     raf = requestAnimationFrame(frame);
@@ -3614,15 +3890,13 @@ function ambientFX() {
   window.addEventListener('pointermove', (e) => {
     tx = e.clientX / window.innerWidth * 2 - 1;
     ty = e.clientY / window.innerHeight * 2 - 1;
-    const r = compass.getBoundingClientRect();
-    angT = Math.atan2(e.clientY - (r.top + r.height / 2), e.clientX - (r.left + r.width / 2)) * 180 / Math.PI + 90;
     lastMove = Date.now();
     wake();
   }, { passive: true });
 
-  // 静止后目标全部回正（视差、倾摆、磁针归北）
+  // 静止后目标全部回正（视差、倾摆）
   setInterval(() => {
-    if (Date.now() - lastMove > 2400) { tx = 0; ty = 0; angT = 0; }
+    if (Date.now() - lastMove > 2400) { tx = 0; ty = 0; }
   }, 600);
 
   // 拨铜钱：翻钱一周 + 轻落
@@ -3644,27 +3918,23 @@ $('#brandMark').innerHTML = brandMark();
 // 开屏一次性入场编排（减弱动效时不加 boot，元素直接全显）
 const motionOK = !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 if (motionOK) document.documentElement.classList.add('boot');
-// 玄学背景：罗盘内加旋转层；铜钱加漂浮层、卦爻加淡入层（静态透明度/角度在外层，规避 keyframes 变量兼容）
-const ambCompass = $('#ambCompass');
-if (ambCompass) {
-  ambCompass.innerHTML = '<div class="amb-spin">' + ambientCompassHTML() + '</div>';
-  document.querySelectorAll('.amb-coin > svg').forEach(svg => {
-    const w = document.createElement('div');
-    w.className = 'amb-float';
-    svg.parentNode.insertBefore(w, svg);
-    w.appendChild(svg);
-  });
-  document.querySelectorAll('.amb-yao > svg').forEach(svg => {
-    const w = document.createElement('div');
-    w.className = 'amb-fade';
-    svg.parentNode.insertBefore(w, svg);
-    w.appendChild(svg);
-  });
-  // 暖光晕移到 body：fixed 全屏铺底，让侧栏/抽屉的毛玻璃能磨到它
-  const aurora = document.querySelector('.amb-aurora');
-  if (aurora) document.body.appendChild(aurora);
-  ambientFX();
-}
+// 玄学背景：铜钱加漂浮层、卦爻加淡入层（静态透明度/角度在外层，规避 keyframes 变量兼容）
+document.querySelectorAll('.amb-coin > svg').forEach(svg => {
+  const w = document.createElement('div');
+  w.className = 'amb-float';
+  svg.parentNode.insertBefore(w, svg);
+  w.appendChild(svg);
+});
+document.querySelectorAll('.amb-yao > svg').forEach(svg => {
+  const w = document.createElement('div');
+  w.className = 'amb-fade';
+  svg.parentNode.insertBefore(w, svg);
+  w.appendChild(svg);
+});
+// 暖光晕移到 body：fixed 全屏铺底，让侧栏/抽屉的毛玻璃能磨到它
+const aurora = document.querySelector('.amb-aurora');
+if (aurora) document.body.appendChild(aurora);
+ambientFX();
 if (motionOK) setTimeout(() => document.documentElement.classList.remove('boot'), 1500);
 applyTheme();
 if (settings.railHidden || isNarrow()) app.classList.add('rail-hidden');
