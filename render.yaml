@@ -28,6 +28,7 @@ services:
         value: production
       - key: LOG_LEVEL
         value: info
+      # Capacitor App 为 https://localhost；网页版（traesite.cn）经同源 FunctionWeb 桥（server/bridge-server.mjs）访问 /v1，无需放开跨域
       - key: CORS_ORIGINS
         value: https://localhost
       - key: ALLOW_SIGNUP
@@ -41,6 +42,11 @@ services:
       # 单次回答的输出上限（服务端硬夹，客户端要更多也会被夹到这里）
       - key: AI_MAX_TOKENS_CAP
         value: "8192"
+      # 单候选超时 25s + 总预算 85s：避免 1 个卡死的模型耗光全部降级时间（客户端 chat 超时 100–120s 与之配套）
+      - key: AI_UPSTREAM_TIMEOUT_MS
+        value: "25000"
+      - key: AI_TOTAL_BUDGET_MS
+        value: "85000"
       # 全站每日总闸门：所有用户加起来一天最多 N 次，给站长余额兜底（0 = 关闭）
       - key: AI_GLOBAL_DAILY_LIMIT
         value: "2000"

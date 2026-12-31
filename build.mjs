@@ -23,6 +23,7 @@ const XHS_EXCLUDE_JS = ['bio-unlock.js'];
 let MODE = process.argv.includes('vendor') ? 'vendor' : 'www';
 if (process.argv.includes('xhs')) MODE = 'xhs';
 if (process.argv.includes('webapp')) MODE = 'webapp';
+if (process.argv.includes('sims')) MODE = 'sims';
 
 // 原样镜像到 www 的静态资源
 const STATIC_DIRS = ['css', 'data', 'img'];
@@ -309,8 +310,32 @@ function syncWebappEngines() {
   log('[webapp/APK] Three.js 按需模块已同步 ' + threeCount + '/' + WEBAPP_THREE.length + ' 项');
 }
 
+// 四个 Three.js 模拟场景共打一个 IIFE（共享一份 three），网页端按需懒加载
+async function buildSims() {
+  const outDir = path.join(ROOT, 'webapp', 'js', 'sims');
+  fs.mkdirSync(outDir, { recursive: true });
+  const outfile = path.join(outDir, 'xj-sims.min.js');
+  await esbuild({
+    entryPoints: [path.join(ROOT, 'sims-src', 'entries', 'index.ts')],
+    outfile,
+    bundle: true,
+    minify: true,
+    format: 'iife',
+    globalName: 'XJSims',
+    target: ['es2020'],
+    charset: 'utf8',
+    legalComments: 'inline',
+    banner: { js: '/*! XuanJue Sims · Three.js (MIT) 场景模拟包：大六壬 / 奇门遁甲 / 六爻铜钱 / 大衍筮法 */' },
+    logLevel: 'warning'
+  });
+  const licSrc = path.join(ROOT, 'node_modules', 'three', 'LICENSE');
+  if (fs.existsSync(licSrc)) fs.copyFileSync(licSrc, path.join(outDir, 'THREE-LICENSE.txt'));
+  log('[sims] 已生成 ' + path.relative(ROOT, outfile) + ' ' + kb(fs.statSync(outfile).size));
+}
+
 if (MODE === 'vendor') await buildVendor();
 else if (MODE === 'webapp') syncWebappEngines();
+else if (MODE === 'sims') await buildSims();
 else if (MODE === 'xhs') {
   await buildXhs();
   const zip = 'releases/xuanjue-v1.5.0-xhs-tool.zip';

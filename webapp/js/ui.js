@@ -18,7 +18,7 @@ function uid() { return 'c' + Date.now().toString(36) + Math.random().toString(3
 function fmtLocalInput(d) { return fmtDT(d).slice(0, 16); }
 
 const QTYPES = ['感情关系', '事业合作', '财务决策', '签约交易', '出行移动', '健康倾向', '其他'];
-const METHODS = ['大六壬', '梅花易数', '小六壬', '六爻', '塔罗', '奇门遁甲'];
+const METHODS = ['大六壬', '梅花易数', '小六壬', '六爻', '塔罗', '奇门遁甲', '大衍筮法'];
 const VENDOR_SRC = {
   tarot: 'js/engines/vendor/tarot-kit.min.js',
   qimen: 'js/engines/vendor/qimendunjia-standalone.min.js',
@@ -145,10 +145,30 @@ async function computeMethod(name, date, qType) {
   if (name === '大六壬') return computeDL(date, qType);
   if (name === '梅花易数') return ShuShu.compute('梅花易数', date);
   if (name === '小六壬') return ShuShu.compute('小六壬', { date, questionType: qType });
-  if (name === '六爻') return ShuShu.compute('六爻', date);
+  if (name === '六爻') {
+    // 真实三枚铜钱概率（三背9/3字6各1/8、一背7与二背8各3/8），并带上问题类型定用神
+    const vals = window.XJExplain ? window.XJExplain.coinCastSix() : [7, 8, 7, 8, 7, 8];
+    return ShuShu.compute('六爻', { date, questionType: qType || '其他', askInfo: { yaos: vals, date, note: '铜钱摇卦' } });
+  }
   if (name === '塔罗') return ShuShu.compute('塔罗', { date, spread: 'three', tarotReverse: settings.tarotReverse });
   if (name === '奇门遁甲') return ShuShu.compute('奇门遁甲', { date, questionType: qType });
+  if (name === '大衍筮法') {
+    const vals = window.XJExplain ? window.XJExplain.dayanCastSix().vals : [7, 8, 7, 8, 9, 8];
+    return recomputeFromVals('大衍筮法', vals, date, qType || '其他');
+  }
   return null;
+}
+// 蓍草/铜钱摇出的六爻值（自下而上 6..9）→ 走同源纳甲排盘接口，保证 3D/动画与解释 100% 一致
+function recomputeFromVals(name, vals, date, qType, meta) {
+  const nums = vals.map(v => Number(v));
+  const isDayan = name === '大衍筮法' || (meta && meta.source && meta.source.indexOf('dayan') === 0);
+  if (isDayan) {
+    const c = ShuShu.liuYaoByYaos(nums, qType || '其他', { date, note: '大衍筮法蓍草起卦' });
+    c.name = '大衍筮法';
+    c.dayanVals = nums.slice();
+    return c;
+  }
+  return ShuShu.compute('六爻', { date, questionType: qType || '其他', askInfo: { yaos: nums, date, note: '摇卦' } });
 }
 function tendOf(t) {
   if (t === '宜主动') return { cls: 'good', txt: t };
@@ -179,7 +199,7 @@ function buildRt(d) {
   const others = {};
   try { others['梅花易数'] = { status: 'ready', comp: ShuShu.compute('梅花易数', now) }; } catch (e) { others['梅花易数'] = { status: 'error' }; }
   try { others['小六壬'] = { status: 'ready', comp: ShuShu.compute('小六壬', { date: now, questionType: '其他' }) }; } catch (e) { others['小六壬'] = { status: 'error' }; }
-  ['六爻', '塔罗', '奇门遁甲'].forEach(n => { others[n] = { status: 'idle' }; });
+  ['六爻', '塔罗', '奇门遁甲', '大衍筮法'].forEach(n => { others[n] = { status: 'idle' }; });
   return {
     key: rtKey(now), date: now, bz, lunar, jq, hl, zs, cs, dl, others,
     current: '大六壬'
@@ -272,8 +292,16 @@ function syncInert() {
   setInert($('#rail'), app.classList.contains('rail-hidden'));
   setInert($('#board'), !app.classList.contains('board-open'));
 }
+function cleanupSimsNow() {
+  if (window.XJSimsHost) XJSimsHost.cleanupDetached();
+  if (typeof simSpecs !== 'undefined') {
+    simSpecs.forEach((v, k) => { if (!document.getElementById(k)) simSpecs.delete(k); });
+  }
+}
 function openBoard(html) {
+  if (window.XJSimsHost) XJSimsHost.disposeScope && XJSimsHost.disposeScope(boardInner);
   boardInner.innerHTML = html;
+  cleanupSimsNow();
   // 重触发"展卷"动画：先摘 class、强制回流、再挂回
   boardInner.classList.remove('in');
   void boardInner.offsetWidth;
@@ -283,12 +311,19 @@ function openBoard(html) {
   syncInert();
   const c = $('.board-close', boardInner);
   if (c) c.onclick = closeBoard;
+  mountSimsIn(boardInner);
+  bindBoardButtons(boardInner, resolveBoardComp);
   if (window.Fx) Fx.enhance(boardInner);
 }
 function closeBoard() {
+  if (window.XJSimsHost && XJSimsHost.isFullscreenOpen()) XJSimsHost.closeFullscreen();
   app.classList.remove('board-open');
   $('#board').setAttribute('aria-hidden', 'true');
   syncInert();
+  if (boardInner && boardInner.children.length) {
+    boardInner.innerHTML = '';
+    cleanupSimsNow();
+  }
 }
 function boardHead(title) {
   return '<div class="board-h"><h3>' + esc(title) + '</h3>' +
@@ -301,8 +336,8 @@ function dlBoard(comp) {
   const tjJi = DaLiuRen.TJ_JI;
   let h = boardHead('大六壬盘面');
 
-  // 天地盘（旋转式盘）
-  h += '<div class="b-sec"><h4>天地盘 · 月将加时</h4>' + shipanHTML(ke) + '</div>';
+  // 天地盘（三维 CosmicBoard 式盘）
+  h += '<div class="b-sec"><h4>天地盘 · 月将加时</h4>' + simSlotHTML('大六壬', comp, { context: 'board', date: comp.date, qType: comp.qType || '其他' }) + '</div>';
 
   // 四课（一→四）
   const lnames = ['日干', '干阴', '日支', '支阴'];
@@ -385,17 +420,20 @@ function genericBoard(name, comp) {
       kvRow('时宫吉凶', r.detail.ji) + kvRow('时宫五行', r.detail.wx) +
       kvRow('时宫属性', r.detail.attr) + kvRow('三宫生克', r.chain) +
       kvRow('释义', r.detail.desc) + '</dl></div>';
-  } else if (name === '六爻') {
-    h += coinTossHTML(r);
+  } else if (name === '六爻' || name === '大衍筮法') {
+    const compObj = comp.result ? comp : { result: r, plain: comp.plain };
+    h += '<div class="b-sec">' + simSlotHTML(name, compObj, { context: 'board', holder: null, date: (compObj.date || comp.date || new Date()), qType: r.topic || r.questionType || '其他' }) + '</div>';
     const ynames = ['初爻', '二爻', '三爻', '四爻', '五爻', '上爻'];
+    const ys = r.yongShen || {};
+    const kw = Array.isArray(r.kongWang) ? r.kongWang.join('') : (r.kongWang || '—');
     h += '<div class="b-sec"><dl class="kv">' +
-      kvRow('本卦', r.benGua) + kvRow('变卦', r.bianGua) + kvRow('互卦', r.huGua) +
-      kvRow('卦宫', r.palace + '（' + r.palaceWx + '）') +
+      kvRow('本卦', r.benGua) + kvRow('变卦', r.bianGua) + kvRow('互卦', r.huGua || '—') +
+      kvRow('卦宫', (r.palace || '') + (r.palaceWx ? '（' + r.palaceWx + '）' : '')) +
       kvRow('世应', '世' + r.shiLine + ' / 应' + r.yingLine) +
       kvRow('动爻', (r.dongPositions && r.dongPositions.length) ? '第' + r.dongPositions.join('、') + '爻' : '无动爻') +
-      kvRow('用神', (r.yongShen.target || '—') + (r.yongShen.yao ? ' · ' + r.yongShen.yao.liuQin + r.yongShen.yao.gz : '')) +
-      kvRow('空亡', (r.kongWang || '—')) + kvRow('月破', r.yuePo.zhi) +
-      kvRow('日辰', r.dayGz) + '</dl></div>';
+      kvRow('用神', (ys.target || '—') + (ys.yao ? ' · ' + ys.yao.liuQin + ys.yao.gz : '')) +
+      kvRow('空亡', kw) + kvRow('月破', (r.yuePo && r.yuePo.zhi) || '—') +
+      kvRow('日辰', r.dayGz || '—') + '</dl></div>';
     h += '<div class="b-sec"><h4>六爻纳甲</h4><div class="yao-row">' +
       r.yaos.map((y, i) => '<div class="yao' + (y.dong ? ' dong' : '') + '">' +
         '<span class="y-n">' + ynames[i] + '</span>' +
@@ -403,6 +441,14 @@ function genericBoard(name, comp) {
         '<span class="y-rest">' + esc([y.liuQin, y.liuShou, y.isShi ? '世' : '', y.isYing ? '应' : ''].filter(Boolean).join(' · ')) + '</span>' +
         (y.dong ? '<span class="y-dong">动</span>' : '') + '</div>').join('') +
       '</div></div>';
+  } else if (name === '奇门遁甲' && Array.isArray(r.palaces)) {
+    const info = r.info || {};
+    h += '<div class="b-sec">' + simSlotHTML('奇门遁甲', comp, { context: 'board', date: (comp.date || new Date()), qType: r.questionType || '其他' }) + '</div>';
+    h += '<div class="b-sec"><h4>局式要点</h4><dl class="kv">' +
+      kvRow('局数', info.ju || '—') + kvRow('节气', String(info.jieqi || '').replace(/^节气：?/, '') || '—') +
+      kvRow('值符', String(info.fu || '').replace(/^值符：?/, '') || '—') + kvRow('值使', String(info.shi || '').replace(/^值使：?/, '') || '—') +
+      kvRow('旬首', info.xunshou || '—') + kvRow('空亡', info.kong || '—') +
+      kvRow('用神', r.targetName || '—') + '</dl></div>';
   } else if (name === '塔罗') {
     h += '<div class="b-sec"><h4>' + esc(r.spreadName || '韦特牌阵') + ' · ' + r.cards.length + '张</h4></div>';
     h += tarotDeckBoard(r.cards);
@@ -421,48 +467,292 @@ function genericBoard(name, comp) {
   openBoard(h);
 }
 
-/* ---------------- 中央阅读块（白话优先，各法门共用） ---------------- */
-function readingBlock(name, comp) {
+/* ---------------- 中央阅读块（三维/动画盘面 + 结构化白话解释） ---------------- */
+const SIM_KIND_BY_METHOD = { '大六壬': 'liuren', '奇门遁甲': 'qimen', '六爻': 'liuyao', '大衍筮法': 'dayan' };
+const simSpecs = new Map();
+let _simSeq = 0;
+
+function explainBodyHTML(name, comp, qType) {
+  if (window.XJExplain) return XJExplain.render(name, comp, { qType });
+  return '<p class="verdict">' + esc(comp && comp.plain && comp.plain.state) + '</p>';
+}
+function tendHeadHTML(name, comp) {
+  const p = (comp && comp.plain) || {};
+  const t = tendOf(p.tendency);
+  return '<span class="method-title">' + esc(name) + '</span><span class="tend-k">传统倾向</span>' +
+    '<span class="tend ' + t.cls + '">' + esc(t.txt) + '</span>' +
+    (p.reviewDays ? '<span class="read-review-tag">建议 ' + p.reviewDays + ' 天回看</span>' : '');
+}
+function simSlotHTML(name, comp, opts) {
+  opts = opts || {};
+  const kind = SIM_KIND_BY_METHOD[name];
+  if (!kind || !comp) return '';
+  const id = 'simslot' + (++_simSeq);
+  const r = comp.result || {};
+  const date = opts.date instanceof Date ? opts.date : (comp.date instanceof Date ? comp.date : new Date());
+  const qType = opts.qType || r.topic || r.questionType || '其他';
+  simSpecs.set(id, {
+    id, kind, name, comp, date, qType,
+    holder: opts.holder || null,
+    context: opts.context || '',
+    compact: !!opts.compact,
+    mode: opts.mode || 'normal',
+    freshCast: !!opts.freshCast,
+    onProgress: opts.onProgress || null,
+    onDone: opts.onDone || null
+  });
+  return '<div class="sim-slot" id="' + id + '" data-sim-slot="' + id + '" data-sim-kind="' + kind + '">' +
+    '<div class="sim-placeholder">正在准备「' + esc(name) + '」推演场景…</div></div>';
+}
+
+function buildSimOpts(spec, extra) {
+  return Object.assign({
+    kind: spec.kind,
+    name: spec.name,
+    comp: spec.comp,
+    qType: spec.qType,
+    compact: spec.compact,
+    reduced: noMotion(),
+    freshCast: !!spec.freshCast,
+    onProgress: spec.onProgress ? (vals, extra) => spec.onProgress(vals, extra, spec.id) : null,
+    onOpenDemo: () => openLiuRenDemo(spec.comp && spec.comp.ke ? spec.comp : getRt().dl),
+    recomputeFromVals: (vals, meta) => recomputeFromVals(spec.name, vals, spec.date, spec.qType, meta),
+    onRecompute: (nc, meta) => updateAfterSimRecompute(spec, nc, meta)
+  }, extra || {});
+}
+function mountSimsIn(scope) {
+  if (!window.XJSimsHost || !scope) return;
+  $$('[data-sim-slot]', scope).forEach(slot => {
+    if (slot.dataset.simMounted || slot._simHandle) return;
+    const spec = simSpecs.get(slot.dataset.simSlot);
+    if (!spec) return;
+    spec.comp = (spec.holder && spec.holder.comp) || spec.comp;
+    XJSimsHost.mount(slot, buildSimOpts(spec));
+  });
+}
+function updateAfterSimRecompute(spec, nc, meta) {
+  spec.comp = nc;
+  if (spec.holder) spec.holder.comp = nc;
+  if (spec.onDone) spec.onDone(nc, meta);
+  // 找到这个场景所在的阅读容器（局部刷新解释，不动 3D canvas）
+  const slotEl = document.getElementById(spec.id) || document.querySelector('[data-sim-slot="' + spec.id + '"]');
+  const wrap = slotEl ? slotEl.closest('[data-reading-block]') : null;
+  if (wrap) {
+    const eb = $('[data-explain-body]', wrap);
+    if (eb) eb.innerHTML = explainBodyHTML(spec.name, nc, spec.qType);
+    const th = $('[data-tend-head]', wrap);
+    if (th) th.innerHTML = tendHeadHTML(spec.name, nc);
+  }
+  // 案例页第一层「盘面事实」同步刷新，避免事实层与解释层不一致
+  if (spec.context && spec.context.indexOf('case:') === 0) {
+    const caseId = decodeURIComponent(spec.context.slice(5));
+    const c = getCase(caseId);
+    const fg = $('[data-fact-grid]');
+    if (c && fg) fg.innerHTML = factsOf(spec.name, nc, c).map(([k, v]) => '<div class="fact"><dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd></div>').join('');
+    const sb = $('[data-src-block]');
+    if (c && sb) {
+      const srcs = sourcesOf(spec.name, nc);
+      sb.innerHTML = '<div class="src-h">依据</div><div class="src-row">' + srcs.map(s => '<span class="src-chip">' + esc(s) + '</span>').join('') + '</div>' +
+        '<p class="layer-note">依据是这套体系内部规则，不等于对现实的验证；不同流派可能给出不同结论。</p>';
+    }
+  }
+}
+function boardHolderFor(nm) {
+  const m = location.hash.match(/^#\/case\/([^/?#]+)/);
+  if (m) {
+    const cache = caseCache[decodeURIComponent(m[1])];
+    if (cache && cache[nm]) return cache[nm];
+  }
+  const r = getRt();
+  return r.others[nm] || null;
+}
+function resolveBoardComp(nm) {
+  const m = location.hash.match(/^#\/case\/([^/?#]+)/);
+  if (m) {
+    const id = decodeURIComponent(m[1]);
+    const cache = caseCache[id];
+    if (cache && cache[nm] && cache[nm].comp) return cache[nm].comp;
+  }
+  const r = getRt();
+  return nm === '大六壬' ? r.dl : (r.others[nm] && r.others[nm].comp);
+}
+function bindBoardButtons(scope, resolver) {
+  if (!scope) return;
+  const getComp = resolver || resolveBoardComp;
+  $$('[data-board]', scope).forEach(b => {
+    b.onclick = ev => {
+      ev.stopPropagation();
+      const nm = b.dataset.board;
+      const cp = getComp(nm);
+      if (!cp) { toast(nm + ' 尚未起盘'); return; }
+      if (nm === '大六壬') dlBoard(cp); else genericBoard(nm, cp);
+    };
+  });
+  $$('[data-lr-demo-open]', scope).forEach(b => {
+    b.onclick = ev => {
+      ev.stopPropagation();
+      const cp = getComp('大六壬');
+      if (cp) openLiuRenDemo(cp);
+    };
+  });
+}
+
+function readingBlock(name, comp, opts) {
+  opts = opts || {};
   if (!compOK(comp)) {
-    return '<div class="reading-head"><span class="method-title">' + esc(name) + '</span>' +
+    return '<div class="reading-head" data-tend-head><span class="method-title">' + esc(name) + '</span>' +
       tendBadge('不可用') + '</div>' +
       '<p class="verdict">该法门此刻未能起盘。</p>' +
       '<p class="b-note">' + esc((comp && (comp.error || (comp.result && comp.result.error))) || '排盘库加载失败，请稍后重试') + '</p>';
   }
-  const p = comp.plain;
-  const t = tendOf(p.tendency);
-  // 「倾向」二字是定语，不是判决：这是这套体系的说法，不是对现实的判定
-  let h = '<div class="reading-head"><span class="method-title">' + esc(name) + '</span>' +
-    '<span class="tend-k">传统倾向</span>' +
-    '<span class="tend ' + t.cls + '">' + esc(t.txt) + '</span></div>';
-  h += '<p class="verdict">' + esc(p.state) + '</p>';
-  h += '<div class="acts">' +
-    '<div class="act-col do"><h4>宜</h4><ul>' + (p.doAct || []).slice(0, 4).map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>' +
-    '<div class="act-col dont"><h4>忌</h4><ul>' + (p.dontAct || []).slice(0, 4).map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>' +
-    '</div>';
-  const sigs = (p.signals || []).slice(0, 5);
-  if (p.env) sigs.push(p.env);
-  if (sigs.length) {
-    h += '<div class="signals">' + sigs.slice(0, 6).map((s, i) =>
-      '<div class="signal"><span class="sig-k">' + (i === sigs.length - 1 && p.env && s === p.env ? '处境' : '观察') + '</span><span>' + esc(s) + '</span></div>'
-    ).join('') + '</div>';
+  const qType = opts.qType || (comp.result && (comp.result.topic || comp.result.questionType)) || '其他';
+  const isFreshPending = !!(opts.freshCast && !opts.freshDone);
+  const tarotCards = (name === '塔罗' && comp.result && Array.isArray(comp.result.cards)) ? comp.result.cards : null;
+  const tarotPending = !!(tarotCards && opts.tarotInteractive && !tarotAllFlipped(opts.tarotFlipped || [], tarotCards.length));
+  let h = '<div class="reading-body-wrap" data-reading-block="' + esc(name) + '">';
+  h += '<div class="reading-head" data-tend-head>' + (isFreshPending ? freshTendHead(name, 0) : (tarotPending ? tarotTendHead(comp, opts.tarotFlipped || []) : tendHeadHTML(name, comp))) + '</div>';
+  const slotOpts = Object.assign({}, opts, {
+    freshCast: isFreshPending,
+    onProgress: isFreshPending ? (vals, extra, slotId) => {
+      const slotEl = document.getElementById(slotId);
+      const box = slotEl ? slotEl.closest('[data-reading-block]') : null;
+      if (!box) return;
+      const n = (vals || []).length;
+      const th = $('[data-tend-head]', box);
+      if (th) th.innerHTML = freshTendHead(name, n);
+      const eb = $('[data-explain-body]', box);
+      if (eb && n < 6) eb.innerHTML = castProgressHTML(name, vals || []);
+    } : null
+  });
+  h += simSlotHTML(name, comp, slotOpts);
+  if (name === '梅花易数' && comp.result && comp.result.up) h += '<div class="meihua-visual-wrap">' + meihuaHTML(comp.result) + '</div>';
+  if (name === '小六壬' && comp.result && Array.isArray(comp.result.positions)) h += xlrHTML(comp.result);
+  if (tarotCards) {
+    if (opts.tarotInteractive) h += tarotInteractiveHTML(comp.result, opts.tarotFlipped || []);
+    else h += tarotSpreadHTML(comp.result.cards);
   }
-  // 法门专属实景盘面（式盘 / 三卦 / 真牌 / 铜钱）
-  if (name === '大六壬' && comp.ke) h += '<div class="read-shipan">' + shipanHTML(comp.ke) + '</div>';
-  if (name === '梅花易数' && comp.result && comp.result.up) h += meihuaHTML(comp.result);
-  if (name === '塔罗' && comp.result && Array.isArray(comp.result.cards)) h += tarotSpreadHTML(comp.result.cards);
-  if (name === '六爻' && comp.result && Array.isArray(comp.result.yaos)) h += coinTossHTML(comp.result);
+  let explainInit = explainBodyHTML(name, comp, qType);
+  if (isFreshPending) explainInit = castProgressHTML(name, []);
+  else if (tarotPending) explainInit = tarotGuideHTML(comp.result, opts.tarotFlipped || []);
+  h += '<div class="xp-root" data-explain-body>' + explainInit + '</div>';
   h += '<div class="read-actions"><button class="btn primary" data-board="' + esc(name) + '">' +
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16M4 12h16M4 19h10"/></svg>展开盘面</button></div>';
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16M4 12h16M4 19h10"/></svg>展开完整盘面</button>' +
+    (name === '大六壬' ? '<button class="btn ghost" type="button" data-lr-demo-open><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8.5"/><path d="m10 8 6 4-6 4z"/></svg>六步排盘演示</button>' : '') +
+    '</div></div>';
   return h;
 }
 function tendBadge(t) { const x = tendOf(t); return '<span class="tend ' + x.cls + '">' + esc(x.txt) + '</span>'; }
 
+
+const YAO_SHORT_NAMES = ['初爻', '二爻', '三爻', '四爻', '五爻', '上爻'];
+const YAO_VAL_LABEL = { 6: '老阴 6', 7: '少阳 7', 8: '少阴 8', 9: '老阳 9' };
+function freshTendHead(name, n) {
+  return '<span class="method-title">' + esc(name) + '</span><span class="tend-k">' + (name === '六爻' ? '铜钱摇卦' : '蓍草起卦') + '</span>' +
+    '<span class="tend wait">已成 ' + (n || 0) + ' / 6 爻</span>';
+}
+function castProgressHTML(name, vals) {
+  const got = vals || [];
+  const isLy = name === '六爻';
+  let h = '<section class="xp-sec cast-guide"><div class="cg-head"><h4>' + (isLy ? '亲手摇出你的六爻' : '亲手抽出你的六爻') +
+    ' <span class="cg-count">已成 ' + got.length + ' / 6 爻</span></h4></div>' +
+    '<div class="cg-slots">' + YAO_SHORT_NAMES.map((nm, i) => {
+      const v = got[i];
+      if (!v) return '<div class="cg-slot is-pending"><small>' + nm + '</small><i class="cg-empty"></i><b>待' + (isLy ? '摇' : '抽') + '</b></div>';
+      const yang = v === 7 || v === 9, dong = v === 6 || v === 9;
+      return '<div class="cg-slot' + (dong ? ' is-dong' : '') + '"><small>' + nm + '</small>' +
+        '<span class="cg-bar ' + (yang ? 'yang' : 'yin') + '">' + (yang ? '<i></i>' : '<i></i><i></i>') + '</span><b>' + YAO_VAL_LABEL[v] + '</b></div>';
+    }).join('') + '</div>' +
+    '<p class="cg-tip">' + (isLy
+      ? '点上方「摇一爻」抛一次三枚铜钱，也可以直接点盘中龟甲；想一次看完可点「自动摇完」。每一爻都来自铜钱的真实随机落面，摇满六爻这里会自动换成你这一卦的白话解读。'
+      : '点上方「抽一爻」由蓍草自动走完「三变」得到一爻（抽满 6 次成一卦），也可点「一键成卦」。想细看分二、挂一、揲四、归奇，可点「下一步」一营一营地推。') + '</p></section>';
+  return h;
+}
+function xlrHTML(r) {
+  const pos = r.positions || [];
+  const d = r.detail || {};
+  return '<div class="xlr-wrap"><div class="xlr-chain">' +
+    pos.map((p, i) => (i ? '<div class="xlr-arrow">→</div>' : '') +
+      '<div class="xlr-pal' + (i === 2 ? ' is-focus' : '') + '"><small>' + esc(p.k) + '宫' + (i === 2 ? ' · 最重' : '') + '</small><b>' + esc(p.v) + '</b><span>' + (i === 0 ? '起因' : i === 1 ? '经过' : '结果') + '</span></div>').join('') +
+    '</div>' +
+    '<div class="xlr-meta"><span class="b-tag gold">时宫 ' + esc(r.time || (pos[2] && pos[2].v) || '') + '</span>' +
+    (d.ji ? '<span class="b-tag">' + esc(d.ji) + '</span>' : '') +
+    (d.wx ? '<span class="b-tag">' + esc(d.wx) + '</span>' : '') +
+    (r.chain ? '<span class="xlr-chain-txt">三宫关系：' + esc(typeof r.chain === 'string' ? r.chain : JSON.stringify(r.chain)) + '</span>' : '') + '</div></div>';
+}
+function tarotAllFlipped(flipped, total) {
+  for (let i = 0; i < total; i++) if (!flipped[i]) return false;
+  return true;
+}
+function tarotTendHead(comp, flipped) {
+  const cards = (comp.result && comp.result.cards) || [];
+  const n = cards.filter((_, i) => flipped[i]).length;
+  return '<span class="method-title">塔罗 · ' + esc(comp.result.spreadName || '三牌阵') + '</span><span class="tend-k">翻牌中</span><span class="tend calm">已翻 ' + n + ' / ' + cards.length + ' 张</span>';
+}
+function tarotCardFaceInner(c) {
+  return (c.reverse ? '<span class="rc-ribbon">逆位</span>' : '') +
+    '<img src="' + TAROT_DIR + esc(c.id) + '.jpg" alt="' + esc(c.name) + '" onerror="this.parentNode.classList.add(\'img-miss\')">' +
+    '<div class="rc-fallback">' + esc(c.name) + '</div>';
+}
+function tarotCardCapInner(c, isUp) {
+  return '<div class="rc-pos">' + esc(c.pos || '') + '</div>' + (isUp
+    ? '<div class="rc-nm' + (c.reverse ? ' rev' : '') + '">' + esc(c.name) + (c.reverse ? ' · 逆' : ' · 正') + '</div><div class="rc-mn">' + esc(c.meaning) + '</div>'
+    : '<div class="rc-flip-hint">点击翻面</div>');
+}
+function tarotInteractiveHTML(r, flipped) {
+  const cards = r.cards || [];
+  return '<div class="td-stage"><div class="td-top"><div class="td-title">牌已洗好并抽定 · <b>' + esc(r.spreadName || '三牌阵') + '</b></div>' +
+    '<button type="button" class="btn ghost sm" data-tarot-reshuffle>重新洗牌</button></div>' +
+    '<div class="spread td-spread">' + cards.map((c, i) => {
+      const isUp = !!flipped[i];
+      return '<div class="rcard td-card' + (isUp ? ' is-flipped' : '') + '" data-tarot-idx="' + i + '" role="button" tabindex="0" aria-pressed="' + String(isUp) + '" aria-label="' + (isUp ? esc(c.name) : '翻开第 ' + (i + 1) + ' 张牌（' + esc(c.pos || '') + '）') + '">' +
+        '<div class="rc-inner">' +
+          '<div class="rc-side rc-side-back"></div>' +
+          '<div class="rc-side rc-side-face' + (c.reverse ? ' rev' : '') + '">' + (isUp ? tarotCardFaceInner(c) : '') + '</div>' +
+        '</div>' +
+        '<div class="rc-cap">' + tarotCardCapInner(c, isUp) + '</div></div>';
+    }).join('') + '</div>' +
+    '<p class="td-tip">牌背朝上、顺序已打乱。凭直觉一张张点开牌面——可以按顺序，也可以先翻你最在意的那一张。</p></div>';
+}
+const TAROT_POS_GUIDE = {
+  '过去': ['事情怎么走到今天', '过往的惯性、已经发生的事与留下的底色'],
+  '现在': ['眼下核心处境', '你此刻正站在什么位置，矛盾集中在哪'],
+  '未来': ['按惯性走的去向', '照现在的走法最可能的发展，用来看趋势而非认命']
+};
+function tarotGuideHTML(r, flipped) {
+  const cards = r.cards || [];
+  const n = cards.filter((_, i) => flipped[i]).length;
+  const opened = [];
+  cards.forEach((c, i) => { if (flipped[i]) opened.push((c.pos || ('第' + (i + 1) + '张')) + ' = 「' + c.name + '」（' + (c.reverse ? '逆位' : '正位') + '）'); });
+  return '<section class="xp-sec tg-guide"><div class="tg-head"><h4>先把 3 张牌都翻开（已翻 ' + n + ' / ' + cards.length + ' 张）</h4>' +
+    '<button type="button" class="btn ghost sm" data-tarot-flip-all>全部翻开</button></div>' +
+    '<div class="tg-pos-grid">' + cards.map(c => {
+      const g = TAROT_POS_GUIDE[c.pos] || [c.pos || '牌位', '这个位置代表的时间阶段或处境角色'];
+      return '<div class="tg-pos-card' + (flipped[cards.indexOf(c)] ? ' is-open' : '') + '"><b>' + esc(c.pos || '') + '</b><strong>' + esc(g[0]) + '</strong><p>' + esc(g[1]) + '</p></div>';
+    }).join('') + '</div>' +
+    (opened.length ? '<p class="tg-opened">已翻开：' + opened.map(esc).join('；') + '</p>' : '') +
+    '<p class="cg-tip">还没翻的牌不会提前剧透。全部翻开后，这里会自动给出三张牌连成故事线的完整白话解读（有利条件、风险阻力、第一步建议）。</p></section>';
+}
+// 原地翻开指定塔罗牌（保留 .rc-inner 节点，保证 CSS 3D 过渡动画完整播放）
+function revealTarotCardDom(root, idx, card) {
+  const el = root.querySelector('.td-card[data-tarot-idx="' + idx + '"]');
+  if (!el || el.classList.contains('is-flipped')) return false;
+  const face = $('.rc-side-face', el);
+  if (face) face.innerHTML = tarotCardFaceInner(card);
+  const cap = $('.rc-cap', el);
+  if (cap) cap.innerHTML = tarotCardCapInner(card, true);
+  el.setAttribute('aria-pressed', 'true');
+  el.setAttribute('aria-label', card.name + '（' + (card.reverse ? '逆位' : '正位') + '）');
+  // 先插入牌面再翻转：直接同步加类（样式重算时 class 变化即可触发过渡）
+  void el.offsetWidth;
+  el.classList.add('is-flipped');
+  return true;
+}
+
 /* ---------------- 塔罗 · 韦特真牌 ---------------- */
 const TAROT_DIR = 'assets/tarot/';
 function tarotSpreadHTML(cards) {
-  return '<div class="spread">' + cards.map((c, i) =>
-    '<div class="rcard" data-board="塔罗" role="button" tabindex="0" title="点击展开盘面">' +
+  return '<div class="spread face-up">' + cards.map((c, i) =>
+    '<div class="rcard is-flipped" data-board="塔罗" role="button" tabindex="0" title="点击展开盘面">' +
       '<div class="rc-inner">' +
         '<div class="rc-side rc-side-back"></div>' +
         '<div class="rc-side rc-side-face' + (c.reverse ? ' rev' : '') + '">' +
@@ -489,29 +779,6 @@ function tarotDeckBoard(cards) {
     '</div></div>';
 }
 
-/* ---------------- 六爻 · 乾隆通宝 ---------------- */
-const COIN_ZI = 'assets/coins/obverse.jpg';
-const COIN_BEI = 'assets/coins/reverse.jpg';
-// 爻值 6老阴 7少阳 8少阴 9老阳；0=字面(乾隆通宝) 1=背面(光背)
-const YAO_COINS = { 6: [0, 0, 0], 7: [0, 0, 1], 8: [0, 1, 1], 9: [1, 1, 1] };
-const YAO_NAMES = ['初爻', '二爻', '三爻', '四爻', '五爻', '上爻'];
-const YAO_LABEL = { 6: '老阴', 7: '少阳', 8: '少阴', 9: '老阳' };
-function coinTossHTML(r) {
-  let h = '<div class="coin-toss">' +
-    '<button class="ct-replay" data-replay type="button">重摇</button>' +
-    '<div class="ct-rows">';
-  r.yaos.forEach((y, i) => {
-    const faces = YAO_COINS[y.val] || [0, 0, 0];
-    h += '<div class="ct-row"><span class="ct-lab">' + YAO_NAMES[i][0] + '</span><div class="ct-coins">' +
-      faces.map(f => '<span class="coin3d" style="--tail:' + (f ? 180 : 0) + 'deg"><i class="c-zi"></i><i class="c-bei"></i></span>').join('') +
-      '</div><div class="ct-bar"><div class="ct-line' + (y.yang ? '' : ' broken') + (y.dong ? ' moving' : '') + '"></div>' +
-      '<span class="ct-meta"><b>' + YAO_LABEL[y.val] + '</b>' + (y.dong ? ' · 动' : '') + '　' + esc(y.gz) + '</span></div></div>';
-  });
-  h += '</div><div class="ct-foot"><span>三字老阴 · 两字一背少阳 · 一字两背少阴 · 三背老阳</span>' +
-    '<span>' + esc(r.benGua) + ' → ' + esc(r.bianGua) + '</span></div></div>';
-  return h;
-}
-
 /* ---------------- 品牌徽标：天圆地方式盘印 ---------------- */
 function brandMark() {
   let ticks = '';
@@ -528,292 +795,6 @@ function brandMark() {
     '<rect class="bm-dia" x="13.4" y="13.4" width="21.2" height="21.2" rx="2.6" transform="rotate(45 24 24)"/>' +
     '<circle class="bm-dot" cx="24" cy="24" r="2.1"/></svg>';
 }
-
-/* ---------------- 大六壬 · 天地式盘 ---------------- */
-let _shipanSeq = 0;
-function shipanHTML(ke, opts) {
-  opts = opts || {};
-  const demo = !!opts.demo, compact = !!opts.compact;
-  const animate = opts.animate !== false;
-  const layer = n => ' class="sp-layer" data-layer="' + n + '"';
-  const C = 180;
-  const sid = 'sp' + (++_shipanSeq);
-  const Z = Lunar.ZHI;
-  const off = ((ke.offset % 12) + 12) % 12;
-  const rot = ((12 - off) % 12) * 30;
-  const kong = ke.kongWang || [];
-  const xy = (b, r) => {
-    const a = (b - 6) * Math.PI / 6;
-    return [(C + r * Math.sin(a)).toFixed(1), (C - r * Math.cos(a)).toFixed(1)];
-  };
-  const defs = '<defs>' +
-    '<radialGradient id="' + sid + '-face" cx="36%" cy="28%" r="78%">' +
-      '<stop offset="0" stop-color="var(--plate-face-hi)"/><stop offset=".58" stop-color="var(--plate-face)"/>' +
-      '<stop offset="1" stop-color="var(--plate-face-lo)"/></radialGradient>' +
-    '<linearGradient id="' + sid + '-rim" x1="0%" y1="0%" x2="100%" y2="100%">' +
-      '<stop offset="0" stop-color="var(--plate-rim-hi)"/><stop offset=".32" stop-color="var(--plate-rim)"/>' +
-      '<stop offset=".68" stop-color="var(--plate-rim-lo)"/><stop offset="1" stop-color="var(--plate-rim-hi)"/></linearGradient>' +
-    '<linearGradient id="' + sid + '-edge" x1="18%" y1="0%" x2="82%" y2="100%">' +
-      '<stop offset="0" stop-color="var(--plate-rim-hi)"/><stop offset=".38" stop-color="var(--plate-rim)"/>' +
-      '<stop offset=".72" stop-color="var(--plate-rim-lo)"/><stop offset="1" stop-color="var(--plate-rim)"/></linearGradient>' +
-    '<radialGradient id="' + sid + '-heaven" cx="42%" cy="34%" r="72%">' +
-      '<stop offset="0" stop-color="var(--plate-heaven-hi)" stop-opacity="0"/>' +
-      '<stop offset=".56" stop-color="var(--plate-heaven)" stop-opacity=".08"/>' +
-      '<stop offset=".84" stop-color="var(--plate-heaven)" stop-opacity=".62"/>' +
-      '<stop offset="1" stop-color="var(--plate-heaven-lo)" stop-opacity=".28"/></radialGradient>' +
-    '<radialGradient id="' + sid + '-hub" cx="36%" cy="28%" r="76%">' +
-      '<stop offset="0" stop-color="var(--plate-hub-hi)"/><stop offset="1" stop-color="var(--plate-hub-lo)"/></radialGradient>' +
-    '<filter id="' + sid + '-shadow" x="-30%" y="-30%" width="160%" height="170%">' +
-      '<feDropShadow dx="0" dy="8" stdDeviation="7" flood-color="var(--plate-shadow)" flood-opacity=".34"/></filter>' +
-    '</defs>';
-  let ticks = '', pins = '';
-  for (let i = 0; i < 96; i++) {
-    const major = i % 8 === 0;
-    const [x1, y1] = xy(i / 8, major ? 160 : 165);
-    const [x2, y2] = xy(i / 8, 171);
-    ticks += '<line class="sp-tick' + (major ? ' major' : '') + '" x1="' + x1 + '" y1="' + y1 + '" x2="' + x2 + '" y2="' + y2 + '"/>';
-  }
-  [45, 135, 225, 315].forEach(deg => {
-    const [x, y] = xy(deg / 30, 166);
-    pins += '<circle class="sp-pin" cx="' + x + '" cy="' + y + '" r="1.8"/>';
-  });
-  // 外盘：地盘十二支（固定）
-  let earth = '';
-  for (let b = 0; b < 12; b++) {
-    const [x, y] = xy(b, 153);
-    earth += '<text class="sp-e' + (b % 3 === 0 ? ' card' : '') + (kong.includes(b) ? ' kong' : '') +
-      '" x="' + x + '" y="' + y + '">' + Z[b] + '</text>';
-  }
-  // 内盘：天盘十二支 + 天将（整体旋转移加正时）
-  let tian = '';
-  for (let b = 0; b < 12; b++) {
-    const [x1, y1] = xy(b, 123);
-    const [x2, y2] = xy(b, 103);
-    tian += '<text class="sp-t" x="' + x1 + '" y="' + y1 + '">' + Z[b] + '</text>' +
-      '<text class="sp-j" x="' + x2 + '" y="' + y2 + '">' + esc(ke.tjByShen[b] || '') + '</text>';
-  }
-  // 扇区
-  const wedge = (p, rIn, rOut, half, cls) => {
-    const a0 = (p - 6) * Math.PI / 6 - half * Math.PI / 180;
-    const a1 = (p - 6) * Math.PI / 6 + half * Math.PI / 180;
-    const pnt = (a, r) => [(C + r * Math.sin(a)).toFixed(1), (C - r * Math.cos(a)).toFixed(1)];
-    const [x0, y0] = pnt(a0, rOut), [x1, y1] = pnt(a1, rOut);
-    const [x2, y2] = pnt(a1, rIn), [x3, y3] = pnt(a0, rIn);
-    return '<path class="' + cls + '" d="M' + x0 + ' ' + y0 + ' A' + rOut + ' ' + rOut + ' 0 0 1 ' + x1 + ' ' + y1 +
-      ' L' + x2 + ' ' + y2 + ' A' + rIn + ' ' + rIn + ' 0 0 0 ' + x3 + ' ' + y3 + ' Z"/>';
-  };
-  // 标记汇聚到宫位（贵人/初/中/末可能同宫）
-  const palaceOf = b => (b - off + 12) % 12;
-  const marks = new Map();
-  const addMark = (p, ch, cls, wedgeCls) => {
-    if (!marks.has(p)) marks.set(p, { chips: [], wedge: null });
-    const m = marks.get(p);
-    m.chips.push({ ch, cls });
-    if (!m.wedge) m.wedge = wedgeCls;
-  };
-  addMark(ke.guiRen.idx, ke.guiRen.label === '昼贵' ? '贵昼' : '贵夜', 'chip-gui', 'sp-w-gui');
-  const sc = ke.sanChuan;
-  addMark(palaceOf(sc.chu.idx), '初', 'chip-chu', 'sp-w-chu');
-  addMark(palaceOf(sc.zhong.idx), '中', 'chip-zhong', 'sp-w-zhong');
-  addMark(palaceOf(sc.mo.idx), '末', 'chip-mo', 'sp-w-mo');
-  let wedges = '', chips = '';
-  marks.forEach((m, p) => {
-    if (m.wedge) wedges += wedge(p, 88, 139, 13.5, 'sp-w ' + m.wedge);
-    const [x, y] = xy(p, 68);
-    const clsRank = { 'chip-gui': 0, 'chip-chu': 1, 'chip-zhong': 2, 'chip-mo': 3 };
-    m.chips.sort((a, b) => clsRank[a.cls] - clsRank[b.cls]);
-    const ch = m.chips.map(c => c.ch).join('');
-    const main = m.chips[0].cls;
-    chips += '<g class="sp-chip ' + main + (ch.length > 1 ? ' two' : '') + '"><circle cx="' + x + '" cy="' + y + '" r="' +
-      (ch.length > 1 ? 13 : 11) + '"/><text x="' + x + '" y="' + y + '">' + esc(ch) + '</text></g>';
-  });
-  // 四课上神：盘缘小点；演示模式同时画出上下神连线
-  let lessonLines = '', lessonDots = '';
-  ke.lessons.forEach((l, i) => {
-    const [x, y] = xy(palaceOf(l.up), 89);
-    const [dx, dy] = xy(palaceOf(l.down), 89);
-    lessonLines += '<line class="sp-link" x1="' + dx + '" y1="' + dy + '" x2="' + x + '" y2="' + y + '"/>';
-    lessonDots += '<circle class="sp-ldot" cx="' + x + '" cy="' + y + '" r="2.4"><title>' +
-      ['日干课', '干阴课', '日支课', '支阴课'][i] + ' 上神' + Z[l.up] + ' ' + esc(l.upTJ || '') + '</title></circle>';
-  });
-  const zhanShi = (ke.yueJiang.idx - off + 12) % 12;
-  const guiPalace = ke.guiRen.idx;
-  const lessonStrip = ke.lessons.map((l, i) =>
-    '<div class="lr-lesson-cell"><span>第' + (i + 1) + '课 · ' + esc(l.role || '') + '</span><b>' + Z[l.up] +
-      '<i>' + esc(l.upTJ || '—') + '</i></b><em>下神 ' + Z[l.down] + ' ' + esc(l.downLabel || '') + '</em></div>').join('');
-  const shenSha = [
-    ['驿马', ke.shenSha && ke.shenSha.yima], ['桃花', ke.shenSha && ke.shenSha.taohua],
-    ['华盖', ke.shenSha && ke.shenSha.huagai], ['太岁', ke.shenSha && ke.shenSha.taiSui],
-    ['月建', ke.shenSha && ke.shenSha.yueJian]
-  ].filter(x => x[1]).map(x => esc(x[0]) + ' ' + esc(x[1])).join(' · ');
-
-  return '<div class="shipan-wrap' + (demo ? ' sp-demo' : '') + (compact ? ' sp-compact' : '') + (animate ? ' sp-animate' : '') + '"' +
-    ' data-sp-focus="all"' + (demo ? ' data-sp-demo' : '') + '>' +
-    '<div class="shipan-stage" tabindex="0" role="button" aria-describedby="' + sid + '-help" aria-label="操作六壬盘：拖动或方向键旋转，点按或回车切换查看状态">' +
-    '<svg class="shipan" viewBox="0 0 360 360" role="img" aria-label="大六壬六壬盘：月将' + esc(ke.yueJiang.zhi) +
-      '，占时' + esc(Z[zhanShi]) + '，三传' + esc(sc.chu.zhi + sc.zhong.zhi + sc.mo.zhi) + '">' +
-    defs +
-    '<g' + layer(1) + '>' +
-      '<circle class="sp-base-depth" cx="180" cy="191" r="175" fill="url(#' + sid + '-edge)"/>' +
-      '<circle class="sp-base" cx="180" cy="186" r="175"/>' +
-      '<circle class="sp-rim-edge" cx="180" cy="180" r="175" fill="url(#' + sid + '-rim)"/>' +
-      '<circle class="sp-rim-glint" cx="180" cy="180" r="172" transform="rotate(-58 180 180)"/>' +
-      '<circle class="sp-face" cx="180" cy="180" r="160" fill="url(#' + sid + '-face)"/>' +
-      '<circle class="sp-bevel-lo" cx="180" cy="180" r="162"/>' +
-      '<circle class="sp-bevel-hi" cx="180" cy="180" r="157"/>' +
-      ticks + pins +
-      '<circle class="sp-r outer" cx="180" cy="180" r="172"/><circle class="sp-r soft" cx="180" cy="180" r="140"/>' +
-      earth +
-      '<circle class="sp-r soft" cx="180" cy="180" r="86"/>' +
-      '<circle class="sp-hub-depth" cx="180" cy="184" r="82"/>' +
-      '<circle class="sp-hub" cx="180" cy="180" r="82" fill="url(#' + sid + '-hub)"/>' +
-      '<circle class="sp-hub-ring" cx="180" cy="180" r="76"/>' +
-      '<circle class="sp-hub-inner" cx="180" cy="180" r="70"/>' +
-      '<text class="sp-cap" x="180" y="160">月将加时</text>' +
-      '<text class="sp-main" x="180" y="186"><tspan class="clay">' + esc(ke.yueJiang.zhi) + '将</tspan>' +
-      '<tspan class="sp-plus"> 加 </tspan><tspan>' + Z[zhanShi] + '时</tspan></text>' +
-      '<text class="sp-sub" x="180" y="206">' + esc(ke.guiRen.label) + ' · ' + (ke.isFuYin ? '伏吟' : ke.isFanYin ? '返吟' : '移宫') + '</text>' +
-    '</g>' +
-    '<g' + layer(2) + '><g class="tp-rot" style="--rot:' + rot + 'deg">' +
-      '<circle class="sp-heaven-side" cx="180" cy="187" r="139"/>' +
-      '<circle class="sp-heaven-edge" cx="180" cy="184" r="139"/>' +
-      '<circle class="sp-heaven-face" cx="180" cy="180" r="139" fill="url(#' + sid + '-heaven)"/>' +
-      '<circle class="sp-heaven-ring" cx="180" cy="180" r="132"/>' +
-      '<circle class="sp-heaven-glint" cx="180" cy="180" r="136" transform="rotate(-72 180 180)"/>' + tian + '</g></g>' +
-    '<g' + layer(3) + '>' + wedge(guiPalace, 88, 139, 13.5, 'sp-w sp-w-gui') + '</g>' +
-    '<g' + layer(4) + '>' + lessonLines + lessonDots + '</g>' +
-    '<g' + layer(5) + '>' + wedges + chips + '</g>' +
-    '</svg>' +
-    '</div>' +
-    '<div class="sp-console"><div class="sp-tools"><button class="sp-tool" type="button" data-sp-view aria-pressed="false">平面视图</button>' +
-      '<button class="sp-tool" type="button" data-sp-reset>重置视角</button>' +
-      '<span class="sp-focus-readout" data-sp-focus-readout aria-live="polite">' + (demo ? '点按切换步骤' : '全盘') + '</span></div>' +
-      '<p class="sp-help" id="' + sid + '-help">拖动旋转 · 点按' + (demo ? '切换步骤' : '切换查看状态') + ' · 方向键微调</p></div>' +
-    (demo ? '<div class="lr-lesson-strip sp-layer" data-layer="4">' + lessonStrip + '</div>' +
-      '<div class="sp-legend sp-layer" data-layer="6"><span><i class="lg gui"></i>贵人临宫</span><span><i class="lg chu"></i>初传</span>' +
-      '<span><i class="lg zhong"></i>中传</span><span><i class="lg mo"></i>末传</span><span class="lk">空亡 ' + esc(kong.map(i => Z[i]).join(' ')) + '</span>' +
-      '<span class="lk">' + esc(shenSha || '本课未列神煞') + '</span></div>' :
-      '<div class="sp-legend"><span><i class="lg gui"></i>贵人临宫</span><span><i class="lg chu"></i>初传</span>' +
-      '<span><i class="lg zhong"></i>中传</span><span><i class="lg mo"></i>末传</span><span class="lk">虚位为旬空</span></div>') +
-    '</div>';
-}
-
-/* ---------------- 大六壬盘 · 直接操作 ---------------- */
-const SP_FOCUS = [
-  { key: 'all', label: '全盘', title: '总览天地盘、天将、四课与三传' },
-  { key: 'plate', label: '天地盘', title: '地盘固定，天盘随月将加占时旋转' },
-  { key: 'gui', label: '天将', title: '查看昼夜贵人落宫' },
-  { key: 'lessons', label: '四课', title: '查看日干、干阴、日支、支阴四课' },
-  { key: 'san', label: '三传', title: '查看初传、中传、末传' }
-];
-let _spDrag = null;
-function spAngle(wrap, name, fallback) {
-  const value = parseFloat(getComputedStyle(wrap).getPropertyValue(name));
-  return Number.isFinite(value) ? value : fallback;
-}
-function spSyncViewButton(wrap) {
-  const flat = wrap.classList.contains('sp-flat');
-  const btn = wrap.querySelector('[data-sp-view]');
-  if (!btn) return;
-  btn.textContent = flat ? '立体视图' : '平面视图';
-  btn.setAttribute('aria-pressed', String(flat));
-}
-function spSetFlat(wrap, flat) {
-  wrap.classList.toggle('sp-flat', flat);
-  spSyncViewButton(wrap);
-}
-function spResetView(wrap) {
-  wrap.classList.remove('sp-flat');
-  wrap.style.removeProperty('--plate-tilt-x');
-  wrap.style.removeProperty('--plate-tilt-z');
-  spSyncViewButton(wrap);
-}
-function spSetFocus(wrap, key) {
-  const item = SP_FOCUS.find(x => x.key === key) || SP_FOCUS[0];
-  wrap.dataset.spFocus = item.key;
-  const readout = wrap.querySelector('[data-sp-focus-readout]');
-  if (readout) { readout.textContent = item.label; readout.title = item.title; }
-}
-function spCycleFocus(wrap) {
-  const index = SP_FOCUS.findIndex(x => x.key === wrap.dataset.spFocus);
-  spSetFocus(wrap, SP_FOCUS[(index + 1) % SP_FOCUS.length].key);
-}
-function spTapPlate(wrap) {
-  if (!wrap) return;
-  if (wrap.hasAttribute('data-sp-demo') && _lrDemo && _lrDemo.root.contains(wrap)) {
-    pauseLiuRenDemo();
-    renderLiuRenStep(_lrDemo, _lrDemo.step >= 6 ? 1 : _lrDemo.step + 1);
-    return;
-  }
-  spCycleFocus(wrap);
-}
-function spNudge(wrap, dx, dy) {
-  const flat = wrap.classList.contains('sp-flat');
-  const x = flat ? spAngle(wrap, '--plate-tilt-x', 9) : Math.max(-55, Math.min(55, spAngle(wrap, '--plate-tilt-x', 9) - dy));
-  const z = spAngle(wrap, '--plate-tilt-z', -3) + dx;
-  wrap.style.setProperty('--plate-tilt-x', x + 'deg');
-  wrap.style.setProperty('--plate-tilt-z', z + 'deg');
-}
-document.addEventListener('pointerdown', e => {
-  const stage = e.target.closest && e.target.closest('.shipan-stage');
-  if (!stage || e.button !== 0) return;
-  const wrap = stage.closest('.shipan-wrap');
-  if (!wrap) return;
-  if (wrap.hasAttribute('data-sp-demo') && _lrDemo && _lrDemo.root.contains(wrap)) pauseLiuRenDemo();
-  _spDrag = {
-    pointerId: e.pointerId, stage, wrap, x: e.clientX, y: e.clientY, moved: false,
-    tiltX: spAngle(wrap, '--plate-tilt-x', 9), tiltZ: spAngle(wrap, '--plate-tilt-z', -3)
-  };
-  wrap.classList.add('sp-dragging');
-  try { stage.setPointerCapture(e.pointerId); } catch (_) {}
-  stage.focus({ preventScroll: true });
-  e.preventDefault();
-}, { passive: false });
-document.addEventListener('pointermove', e => {
-  if (!_spDrag || e.pointerId !== _spDrag.pointerId) return;
-  const dx = e.clientX - _spDrag.x, dy = e.clientY - _spDrag.y;
-  if (Math.hypot(dx, dy) > 4) _spDrag.moved = true;
-  const z = _spDrag.tiltZ + dx * .35;
-  const x = _spDrag.wrap.classList.contains('sp-flat') ? _spDrag.tiltX :
-    Math.max(-55, Math.min(55, _spDrag.tiltX - dy * .25));
-  _spDrag.wrap.style.setProperty('--plate-tilt-x', x + 'deg');
-  _spDrag.wrap.style.setProperty('--plate-tilt-z', z + 'deg');
-  e.preventDefault();
-}, { passive: false });
-function spEndDrag(e, tap) {
-  if (!_spDrag || e.pointerId !== _spDrag.pointerId) return;
-  const drag = _spDrag;
-  _spDrag = null;
-  drag.wrap.classList.remove('sp-dragging');
-  try { drag.stage.releasePointerCapture(e.pointerId); } catch (_) {}
-  if (tap && !drag.moved) spTapPlate(drag.wrap);
-}
-document.addEventListener('pointerup', e => spEndDrag(e, true));
-document.addEventListener('pointercancel', e => spEndDrag(e, false));
-document.addEventListener('click', e => {
-  const wrap = e.target.closest && e.target.closest('.shipan-wrap');
-  if (!wrap) return;
-  if (e.target.closest('[data-sp-view]')) { spSetFlat(wrap, !wrap.classList.contains('sp-flat')); return; }
-  if (e.target.closest('[data-sp-reset]')) { spResetView(wrap); return; }
-  if (e.detail === 0 && e.target.closest('.shipan-stage')) spTapPlate(wrap);
-});
-document.addEventListener('keydown', e => {
-  const stage = e.target.closest && e.target.closest('.shipan-stage');
-  if (!stage) return;
-  const wrap = stage.closest('.shipan-wrap');
-  if (wrap.hasAttribute('data-sp-demo') && _lrDemo && _lrDemo.root.contains(wrap)) pauseLiuRenDemo();
-  const step = e.shiftKey ? 15 : 5;
-  let handled = true;
-  if (e.key === 'ArrowLeft') spNudge(wrap, -step, 0);
-  else if (e.key === 'ArrowRight') spNudge(wrap, step, 0);
-  else if (e.key === 'ArrowUp') spNudge(wrap, 0, -step);
-  else if (e.key === 'ArrowDown') spNudge(wrap, 0, step);
-  else if (e.key === 'Enter' || e.key === ' ') spTapPlate(wrap);
-  else if (e.key.toLowerCase() === 'f') spSetFlat(wrap, !wrap.classList.contains('sp-flat'));
-  else if (e.key.toLowerCase() === 'r') spResetView(wrap);
-  else handled = false;
-  if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
-});
 
 /* ---------------- 大六壬 · 分步排盘演示 ---------------- */
 let _lrDemo = null;
@@ -842,7 +823,7 @@ function liurenDemoSteps(comp) {
     },
     {
       title: '昼夜贵人落宫', tag: '天将',
-      body: '<p>按日干起贵人，再依据昼夜顺逆布置十二天将。朱砂标记的是贵人所在地支，乘神为 <b>' + esc(ke.guiRen.chengShen) + '</b>。</p>' +
+      body: '<p>按日干起贵人，再按昼夜决定顺布或逆布十二天将，刻在天盘外圈随盘转。地盘 <b>' + esc(ke.guiRen.zhi) + '</b> 为贵人加临位，天盘「贵」字落在 <b>' + esc(ke.guiRen.chengShen) + '</b> 支上。</p>' +
         '<div class="lr-step-metrics"><span>日干<b>' + esc(ke.dayGan) + '</b></span><span>贵人<b>' + esc(ke.guiRen.label + ' · ' + ke.guiRen.zhi) + '</b></span><span>乘神<b>' + esc(ke.guiRen.chengShen) + '</b></span></div>'
     },
     {
@@ -868,8 +849,10 @@ function renderLiuRenStep(state, step) {
   state.step = step;
   state.root.dataset.step = String(step);
   $$('.sp-layer', state.root).forEach(el => el.classList.toggle('is-visible', Number(el.dataset.layer) <= step));
-  const svg = $('.shipan', state.root);
-  if (svg) svg.setAttribute('class', step >= 2 ? 'shipan is-spun' : 'shipan');
+  const slot = $('#lrDemoSimSlot');
+  if (slot && slot._simHandle && typeof slot._simHandle.applyDemoStep === 'function') {
+    slot._simHandle.applyDemoStep(step);
+  }
   const article = $('#lrDemoArticle');
   if (article) {
     article.innerHTML = '<div class="lr-step-kicker">' + String(step).padStart(2, '0') + ' / 06 · ' + esc(item.tag) + '</div>' +
@@ -924,8 +907,11 @@ function closeLiuRenDemo() {
   const state = _lrDemo;
   clearTimeout(state.timer);
   _lrDemo = null;
+  if (state.demoHandle) { try { state.demoHandle.dispose(); } catch (e) {} state.demoHandle = null; }
   state.root.classList.remove('show', 'lr-open');
   state.root.innerHTML = '';
+  if (window.XJSimsHost && XJSimsHost.refreshPauses) XJSimsHost.refreshPauses();
+  cleanupSimsNow();
   if (state.returnFocus && document.contains(state.returnFocus)) state.returnFocus.focus();
 }
 function openLiuRenDemo(comp) {
@@ -940,8 +926,8 @@ function openLiuRenDemo(comp) {
     '<header class="lr-demo-head"><div><span class="lr-demo-kicker">DA LIU REN / 排盘演示</span><h2 id="lrDemoTitle">一张六壬盘，如何随时间排出来</h2></div>' +
     '<button class="lr-demo-close" id="lrDemoClose" type="button" aria-label="关闭排盘演示">×</button></header>' +
     '<div class="lr-demo-grid"><section class="lr-demo-plate" aria-label="六壬盘动画">' +
-    '<div class="lr-demo-plate-head"><span>天地盘 · 实时推演</span><b>' + esc(fmtDT(new Date(comp.date))) + '</b></div>' +
-    shipanHTML(comp.ke, { demo: true, animate: !reduced }) + '</section>' +
+    '<div class="lr-demo-plate-head"><span>天地盘 · 三维实时推演</span><b>' + esc(fmtDT(new Date(comp.date))) + '</b></div>' +
+    '<div class="lr-demo-sim-slot" id="lrDemoSimSlot" data-lr-demo-slot></div>' + '</section>' +
     '<section class="lr-demo-story"><div class="lr-demo-progress" id="lrDemoProgress"></div>' +
     '<nav class="lr-demo-tabs" aria-label="排盘步骤">' + steps.map((s, i) =>
       '<button type="button" data-lr-step="' + (i + 1) + '" aria-current="false"><b>' + String(i + 1).padStart(2, '0') + '</b><span>' + esc(s.tag) + '</span></button>').join('') + '</nav>' +
@@ -951,8 +937,22 @@ function openLiuRenDemo(comp) {
     '<button class="btn primary" id="lrDemoNext" type="button">下一步 →</button></div>' +
     '<p class="lr-demo-note">动画演示的是排盘顺序，不是吉凶结论。你可以随时暂停、跳步或重播。</p>' +
     '</section></div></div>';
-  const state = { root, steps, step: 1, playing: false, timer: null, reduced, returnFocus };
+  const state = { root, steps, step: 1, playing: false, timer: null, reduced, returnFocus, demoHandle: null };
   _lrDemo = state;
+  const simEl = $('#lrDemoSimSlot');
+  if (simEl && window.XJSimsHost) {
+    state.demoHandle = XJSimsHost.mount(simEl, {
+      kind: 'liuren', name: '大六壬', comp, mode: 'demo', reduced,
+      initialStep: reduced ? 6 : 1,
+      onAdvanceStep: () => {
+        pauseLiuRenDemo();
+        renderLiuRenStep(state, state.step >= 6 ? 1 : state.step + 1);
+      },
+      registerStepApplier: () => {
+        if (simEl._simHandle && simEl._simHandle.applyDemoStep) simEl._simHandle.applyDemoStep(state.step);
+      }
+    });
+  }
   $('#lrDemoClose').onclick = closeLiuRenDemo;
   $('#lrDemoPrev').onclick = () => { pauseLiuRenDemo(); renderLiuRenStep(state, Math.max(1, state.step - 1)); };
   $('#lrDemoNext').onclick = () => { pauseLiuRenDemo(); renderLiuRenStep(state, Math.min(6, state.step + 1)); };
@@ -964,6 +964,7 @@ function openLiuRenDemo(comp) {
   root.onclick = e => { if (e.target === root) closeLiuRenDemo(); };
   renderLiuRenStep(state, reduced ? 6 : 1);
   if (!reduced) playLiuRenDemo(false);
+  if (window.XJSimsHost && XJSimsHost.refreshPauses) XJSimsHost.refreshPauses();
   $('#lrDemoClose').focus();
 }
 
@@ -1019,9 +1020,7 @@ function meihuaHTML(r) {
     '<span class="mr-d">体 ' + esc(r.tiGua.n) + '（' + esc(r.tiGua.wx) + '）主自身 · 用 ' + esc(r.yongGua.n) + '（' + esc(r.yongGua.wx) + '）主所问</span></div></div>';
 }
 
-/* ---------------- 视图：时课首页 ---------------- */
-/* 问题卡：五问不是门槛，是「帮我想清楚」展开后的可选脚手架。
-   用户只想写一句话就起课，产品不该拦他；愿意多想两分钟的人，这里接得住。 */
+/* ---------------- 视图：首页（先选法门 → 只出所选盘） ---------------- */
 const QCARD_FIELDS = [
   ['choice', '在什么之间选择', '例如：接 offer A / 留在现公司'],
   ['deadline', '什么时候要定', '例如：本月底前要给答复'],
@@ -1035,280 +1034,507 @@ function qcardInputsHTML(card) {
     esc(card && card[k] || '') + '" placeholder="' + esc(ph) + '"></label>').join('');
 }
 
-function renderHome() {
-  qtypeSel = '其他'; // 每次重绘首页都重置：上一次选的问题类型不该带到下一次
+const PICK_ORDER = ['大六壬', '六爻', '大衍筮法', '奇门遁甲', '塔罗', '梅花易数', '小六壬'];
+const METHOD_INFO = {
+  '大六壬': {
+    tag: '全局与脉络', desc: '天地式盘，看事情来龙去脉', feat: '3D 天地盘 · 点选地支',
+    icon: '<rect x="3.5" y="3.5" width="17" height="17" rx="2"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="1.2"/>'
+  },
+  '六爻': {
+    tag: '一事一卦', desc: '三枚铜钱，亲手摇出六爻', feat: '3D 摇钱 · 逐爻成卦',
+    icon: '<circle cx="7" cy="8" r="3.4"/><circle cx="16.5" cy="8.5" r="3.4"/><circle cx="12" cy="16.5" r="3.4"/><rect x="5.8" y="6.8" width="2.4" height="2.4"/><rect x="15.3" y="7.3" width="2.4" height="2.4"/><rect x="10.8" y="15.3" width="2.4" height="2.4"/>'
+  },
+  '大衍筮法': {
+    tag: '古筮手占', desc: '四十九蓍草，亲手抽爻成卦', feat: '3D 蓍草 · 四营成卦',
+    icon: '<path d="M8 4v16M10.5 3v17M13 4v16M15.5 3.5v16"/><path d="M5 20h14"/><path d="M7 8h9" opacity=".45"/>'
+  },
+  '奇门遁甲': {
+    tag: '时机与方位', desc: '四层转盘，看格局与切入时机', feat: '3D 四层盘 · 九宫点选',
+    icon: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="5"/><path d="M12 3.5v17M3.5 12h17M7 7l10 10M17 7L7 17" opacity=".45"/>'
+  },
+  '塔罗': {
+    tag: '照见处境', desc: '洗好三张牌，亲手一张张翻', feat: '随机洗牌 · 逐张翻面',
+    icon: '<rect x="3.5" y="5" width="8" height="14" rx="1.5" transform="rotate(-8 7.5 12)"/><rect x="12" y="4.5" width="8" height="14" rx="1.5" transform="rotate(8 16 12)"/><path d="M12 8l1 2.2 2.3.3-1.7 1.6.4 2.3-2-1.1" stroke-width="1.1"/>'
+  },
+  '梅花易数': {
+    tag: '体用变化', desc: '按起课时间，看本互变三卦', feat: '三卦联动图',
+    icon: '<circle cx="12" cy="7" r="2.4"/><circle cx="16.8" cy="10.5" r="2.4"/><circle cx="15" cy="16.2" r="2.4"/><circle cx="9" cy="16.2" r="2.4"/><circle cx="7.2" cy="10.5" r="2.4"/><circle cx="12" cy="12" r="1.4"/>'
+  },
+  '小六壬': {
+    tag: '轻量速览', desc: '月日时三宫，看起因经过结果', feat: '三宫卡片速览',
+    icon: '<circle cx="6" cy="12" r="3"/><circle cx="12" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h0M15 12h0"/>'
+  }
+};
+
+const ws = {
+  phase: 'pick',        // 'pick' 选法门 | 'run' 推演工作台
+  selected: [],         // 已勾选法门（按勾选顺序，1～2 个）
+  qType: '其他',
+  question: '',
+  card: XD.blankCard(),
+  moreOpen: false,
+  date: null,           // 当前推演使用的起课时间
+  loadToken: 0,
+  items: {}             // method -> { comp, holder, status, fresh, freshDone, tarotFlipped }
+};
+
+function wsCastDate() { return ws.date || homeCastDate || new Date(); }
+function methodIconSVG(name) {
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+    ((METHOD_INFO[name] || {}).icon || '') + '</svg>';
+}
+
+/* ---------------- 选法门视图 ---------------- */
+function renderPickHome() {
   const r = getRt();
   const cases = listCases();
   const due = cases.filter(c => { const s = XD.dueState(c).state; return s === 'due' || s === 'late'; });
-  const cur = r.current === '大六壬' ? r.dl : (r.others[r.current] && r.others[r.current].comp);
-
-  let h = '<div class="reading-inner" data-view="home">';
-  h += '<section class="home-intro">' +
-    '<div class="hero-copy">' +
-      '<div class="hero-kicker"><span class="status-dot"></span>XUANJUE / DECISION ENGINE<span class="hero-version">V2.0</span></div>' +
-      '<h1 class="home-h1">把问题想清楚，<br><span>把判断留下来。</span></h1>' +
-      '<p class="home-sub">写下来，先看清选项与期限；起一课，得到一个<b>有出处</b>的传统视角；然后留下你自己的判断，过些天回来对照。</p>' +
-    '</div>' +
-    '<section class="hero-instrument lr-instrument" aria-label="随时间变化的大六壬六壬盘">' +
-      '<div class="instrument-head"><span><i></i>LIUREN / 六壬实盘</span><span id="lrState">' + (homeCastDate ? '指定时刻' : '此刻同步') + '</span></div>' +
-      '<div class="lr-home-plate">' + shipanHTML(r.dl.ke, { compact: true, animate: false }) + '</div>' +
-      '<div class="instrument-foot lr-instrument-foot"><label class="lr-time-label" for="rtInput"><span>起盘时间</span>' +
-        '<input type="datetime-local" id="rtInput" value="' + esc(fmtLocalInput(homeCastDate || r.date)) + '" step="60"></label>' +
-        '<button class="instrument-btn" id="lrNowBtn" type="button">回到此刻</button></div>' +
-    '</section>' +
-  '</section>';
-
-  // 到期复盘：产品的回头钩子。不催"准不准"，只提醒"该看看当时的判断了"
-  if (due.length) {
-    h += '<button class="due-banner" id="dueGo"><span class="due-n">' + due.length + '</span>' +
-      '<span class="due-t">条问事到了复盘的时候<i>不是查准不准，是看你当时怎么想的</i></span>' +
-      '<span class="due-arrow">→</span></button>';
-  }
-
-  // 重要日期提醒：未来 7 天 + 昨天；没有临近日期时不占位
   const impUp = listImportant()
     .map(it => ({ it, d: daysUntil(it.date, it) }))
     .filter(x => x.d !== null && x.d >= -1 && x.d <= 7)
     .sort((a, b) => a.d - b.d);
-  if (impUp.length) {
-    const n = impUp[0];
-    h += '<button class="due-banner imp-banner" id="impGo"><span class="due-n">⌾</span>' +
-      '<span class="due-t">' + esc(n.it.name) + ' · ' + importantDayText(n.d) +
-      (impUp.length > 1 ? ' 等 ' + impUp.length + ' 个重要日期' : '') +
-      '<i>生日、约定与事务节点，别忘了</i></span><span class="due-arrow">→</span></button>';
-  }
 
-  // 起课：唯一创建入口，放在首屏最前
-  h += '<div class="ask-box" id="askBox">' +
-    '<textarea id="askInput" rows="2" placeholder="一句话说清处境：这个 offer 要不要接，月底前要给答复…"></textarea>' +
+  let h = '<div class="reading-inner mp-view" data-view="home">';
+  h += '<header class="mp-head">' +
+    '<div class="mp-kicker"><span class="status-dot"></span>此刻 ' + esc(r.bz.year.gz + ' ' + r.bz.month.gz + ' ' + r.bz.day.gz + ' ' + r.bz.hour.gz) + ' · ' + esc(r.jq.cur ? r.jq.cur.name : '') + '</div>' +
+    '<h1 class="mp-title">你想用哪种方式推演？</h1>' +
+    '<p class="mp-sub">先选法门，再出对应的盘。选一个专注看，或选两个对照看——不多摆一个你没选的盘。</p>' +
+  '</header>';
+
+  // 一句话处境（可留空）
+  h += '<div class="mp-ask">' +
+    '<textarea id="askInput" rows="1" placeholder="写下你想问的事（可留空直接起课），例如：这个 offer 要不要接，月底前要给答复…">' + esc(ws.question) + '</textarea>' +
     '<div class="ask-tip" id="askTip" hidden></div>' +
-    '<div class="qcard" id="qcard" hidden>' + qcardInputsHTML(null) +
-      '<p class="qc-note">这些都只存在你本机，用来以后对照"你当时怎么想"。</p></div>' +
-    '<div class="ask-bar">' +
-    '<button class="card-toggle" id="cardToggle" aria-expanded="false" aria-controls="qcard">' +
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>帮我想清楚</button>' +
-    '<div class="q-chips" id="qChips">' +
-    QTYPES.map(q => '<button class="chip' + (q === '其他' ? ' on' : '') + '" data-q="' + esc(q) + '">' + esc(q) + '</button>').join('') +
+    '<div class="mp-ask-foot"><div class="mp-qchips" id="qChips"><span class="mp-qk">类型</span>' +
+      QTYPES.map(q => '<button type="button" class="chip' + (q === (ws.qType || '其他') ? ' on' : '') + '" data-q="' + esc(q) + '">' + esc(q) + '</button>').join('') +
     '</div>' +
-    '<button class="ask-send" id="askSend">起课<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>' +
-    '</div></div>';
-  h += '<div class="ask-hint"><span><kbd>Enter</kbd> 起课</span><span><kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</span><span><kbd>/</kbd> 快速聚焦</span></div>';
+    '<button type="button" class="mp-more-btn" id="mpMoreBtn" aria-expanded="' + String(ws.moreOpen) + '">' +
+      (ws.moreOpen ? '收起补充信息 ▴' : '补充问题卡 / 指定起课时间 ▾') + '</button></div>' +
+    '<div class="mp-more" id="mpMoreBox"' + (ws.moreOpen ? '' : ' hidden') + '>' +
+      '<div class="mp-more-grid">' + qcardInputsHTML(ws.card) + '</div>' +
+      '<label class="mp-time-row"><span>起课时间（默认此刻）</span><input type="datetime-local" id="mpTimeInput" value="' + esc(fmtLocalInput(homeCastDate || r.date)) + '" step="60">' +
+      '<button type="button" class="link-btn" id="mpNowBtn">用此刻时间</button></label>' +
+      '<p class="mp-more-note">以上都只存在你的本机，用来以后对照「当时怎么想的」。</p>' +
+    '</div>' +
+  '</div>';
 
-  // 最近问事：让「问 → 复盘」的连续性在首屏可见
-  if (cases.length) {
-    h += '<section class="home-recent"><div class="hr-head"><h3>最近问事</h3>' +
-      '<a class="link-btn" href="#/history">全部 ›</a></div>';
-    cases.slice(0, 3).forEach(c => {
-      const ds = XD.dueState(c);
-      h += '<a class="hr-item" href="#/case/' + esc(c.id) + '">' +
-        '<span class="hr-t">' + esc(c.title) + '</span>' +
-        '<span class="hr-s st-' + ds.state + '">' + esc(ds.label) + '</span></a>';
-    });
-    h += '</section>';
+  // 法门选择表（最多 2 个）
+  h += '<div class="mp-grid-head"><h2>选择推演法门</h2><span>点击卡片勾选，再点一张可加选对照</span></div>';
+  h += '<div class="mp-grid" role="group" aria-label="选择推演法门，最多两个">' +
+    PICK_ORDER.map(name => {
+      const info = METHOD_INFO[name];
+      const idx = ws.selected.indexOf(name);
+      const on = idx >= 0;
+      return '<button type="button" class="mp-card' + (on ? ' is-on' : '') + '" data-pick-method="' + esc(name) + '" aria-pressed="' + String(on) + '">' +
+        '<span class="mp-check">' + (on ? '<i class="mp-num">' + (idx + 1) + '</i>' : '') + '</span>' +
+        '<span class="mp-ico">' + methodIconSVG(name) + '</span>' +
+        '<span class="mp-name">' + esc(name) + '</span>' +
+        '<span class="mp-tagline">' + esc(info.tag) + '</span>' +
+        '<span class="mp-desc">' + esc(info.desc) + '</span>' +
+        '<span class="mp-feat">' + esc(info.feat) + '</span>' +
+      '</button>';
+    }).join('') + '</div>';
+
+  // 底部确认栏
+  const n = ws.selected.length;
+  const startLabel = n === 0 ? '先点选 1 个法门' : (n === 1 ? '用「' + ws.selected[0] + '」开始推演' : '开始推演（' + ws.selected.join(' + ') + '）');
+  h += '<div class="mp-foot"><div class="mp-foot-info">' +
+    (n === 0
+      ? '<span class="mp-hint">尚未选择法门 · 最多可同时选 2 个</span>'
+      : '<span class="mp-sel-label">已选</span><div class="mp-sel-chips">' +
+        ws.selected.map(s => '<span class="mp-sel-chip">' + esc(s) + '<button type="button" data-pick-remove="' + esc(s) + '" aria-label="取消' + esc(s) + '">×</button></span>').join('') + '</div>') +
+    '</div><button type="button" class="btn primary mp-start" id="mpStartBtn"' + (n ? '' : ' disabled') + '>' + esc(startLabel) + '<span class="mp-arr">→</span></button></div>';
+
+  // 轻量提醒与最近记录（不占视觉重心，只有存在时才出现）
+  if (due.length) {
+    h += '<button class="due-banner" id="dueGo"><span class="due-n">' + due.length + '</span>' +
+      '<span class="due-t">条问事到了复盘的时候<i>不是查准不准，是看你当时怎么想的</i></span><span class="due-arrow">→</span></button>';
   }
-
-  // 此刻天时：保留它的美，但明确降为背景，不针对用户的问题
-  h += '<section class="now-sec"><div class="now-head"><h3>' + (homeCastDate ? '指定时刻天时' : '此刻天时') + '</h3><span>背景参考 · 不针对你的问题</span></div>';
-  h += '<div class="now-meta"><div class="now-gz">' +
-    gzSpan(r.bz.year.gz) + '<span class="sep">·</span>' + gzSpan(r.bz.month.gz) + '<span class="sep">·</span>' +
-    gzSpan(r.bz.day.gz) + gzSpan(r.bz.hour.gz) + '</div>';
-  h += '<div class="now-cols">' +
-    nc('农历', r.lunar ? r.lunar.monthStr + r.lunar.dayStr : '—') +
-    nc('时辰', r.dl.sc.name + ' ' + r.dl.sc.range) +
-    nc('节气', (r.jq.cur ? r.jq.cur.name : '—') + ' → ' + (r.jq.next ? r.jq.next.name : '—')) +
-    nc('值神', r.zs.n + (r.zs.g ? '（吉）' : '（凶）')) +
-    nc('冲煞', r.cs.chong + ' · ' + r.cs.sha) +
-    '</div>';
-  h += '<div class="now-yiji"><span class="yj-char yi">宜</span><span class="yj-tags">' +
-    r.hl.yi.slice(0, 5).map(x => '<span class="yj-tag">' + esc(x) + '</span>').join('') + '</span>' +
-    '<span class="yj-char ji" style="margin-left:8px">忌</span><span class="yj-tags">' +
-    r.hl.ji.slice(0, 5).map(x => '<span class="yj-tag">' + esc(x) + '</span>').join('') + '</span></div>';
-  h += '</div>';
-
-  // 当前法门的传统解释（同一时刻只渲染一个）
-  h += '<div id="readZone">' + (cur ? readingBlock(r.current, cur) : loadingBlock()) + '</div>';
-
-  // 换一种视角：并列参考，不做"多法一致=更准"的暗示
-  h += '<div class="other-methods"><div class="om-head"><h3>换一种视角</h3><span>不同方法依据不同，并列看看即可，不互相验证</span></div><div class="om-row">';
-  METHODS.forEach(name => {
-    if (name === r.current) { h += '<span class="m-cap current">' + esc(name) + '</span>'; return; }
-    const o = name === '大六壬' ? null : r.others[name];
-    if (!o || o.status === 'idle') {
-      h += '<button class="m-cap" data-method="' + esc(name) + '"><span class="mini-load">' + esc(name) + ' · 起盘</span></button>';
-    } else if (o.status === 'loading') {
-      h += '<span class="m-cap loading"><span class="spin"></span>' + esc(name) + '</span>';
-    } else if (o.status === 'ready' && compOK(o.comp)) {
-      const t = tendOf(o.comp.plain.tendency);
-      h += '<button class="m-cap" data-method="' + esc(name) + '"><span class="dot ' + t.cls + '"></span>' + esc(name) + '</button>';
-    } else {
-      h += '<button class="m-cap" data-method="' + esc(name) + '"><span class="dot na"></span>' + esc(name) + '</button>';
-    }
-  });
-  h += '</div></div>';
-
-  // 此刻问对（同一时刻的课，问多少轮都不重新起盘）
-  h += rtChatHTML();
-  h += '</section>';
-
+  if (impUp.length) {
+    const x = impUp[0];
+    h += '<button class="due-banner imp-banner" id="impGo"><span class="due-n">⌾</span>' +
+      '<span class="due-t">' + esc(x.it.name) + ' · ' + importantDayText(x.d) +
+      (impUp.length > 1 ? ' 等 ' + impUp.length + ' 个重要日期' : '') + '<i>生日、约定与事务节点，别忘了</i></span><span class="due-arrow">→</span></button>';
+  }
+  if (cases.length) {
+    h += '<div class="mp-recent"><span class="mp-recent-k">最近问事</span>' +
+      cases.slice(0, 3).map(c => '<a class="mp-recent-link" href="#/case/' + esc(c.id) + '">' + esc(c.title) + '</a>').join('') +
+      '<a class="link-btn" href="#/history">全部 ›</a></div>';
+  }
   h += '<p class="stance-note">玄决不预测现实，也不替你做决定。它只是把一套传统观察方式摆在你面前，判断与选择始终是你的。</p>';
   h += '</div>';
-  view.innerHTML = h;
-  bindHome();
-  bindRtChat();
-  if (window.Fx) Fx.enhance(view);
-}
-function gzSpan(g) { return '<span style="font-family:var(--serif);letter-spacing:.06em">' + esc(g) + '</span>'; }
-function nc(k, v) { return '<span class="nc"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + '</span></span>'; }
-function loadingBlock() {
-  return '<div class="reading-head"><span class="method-title">起盘中</span></div>' +
-    '<p class="verdict" style="font-size:18px;color:var(--ink-3)"><span class="spin" style="display:inline-block;width:15px;height:15px;border:2px solid var(--line-2);border-top-color:var(--clay);border-radius:50%;animation:spin .7s linear infinite;vertical-align:-2px;margin-right:10px"></span>正在加载排盘库…</p>';
+  return h;
 }
 
-let qtypeSel = '其他';
-function bindHome() {
+function togglePickMethod(name) {
+  const i = ws.selected.indexOf(name);
+  if (i >= 0) { ws.selected.splice(i, 1); return; }
+  if (ws.selected.length >= 2) {
+    const removed = ws.selected.shift();
+    ws.selected.push(name);
+    toast('一次最多对照 2 个法门，已把最早选的「' + removed + '」换成「' + name + '」');
+    return;
+  }
+  ws.selected.push(name);
+}
+
+function bindPickHome() {
   const input = $('#askInput');
   const tip = $('#askTip');
-  const qcard = $('#qcard');
-  const toggle = $('#cardToggle');
-
-  const rtInput = $('#rtInput');
-  if (rtInput) rtInput.onchange = () => {
-    const next = new Date(rtInput.value);
-    if (isNaN(next.getTime())) { toast('请选择有效的起盘时间'); return; }
-    const snap = snapshotHome();
-    homeCastDate = next;
-    rt = null;
-    renderHome();
-    restoreHome(snap);
-  };
-  const lrNow = $('#lrNowBtn');
-  if (lrNow) lrNow.onclick = () => {
-    const snap = snapshotHome();
-    homeCastDate = null;
-    rt = null;
-    renderHome();
-    restoreHome(snap);
-  };
-  // chip 选择
-  $$('#qChips .chip').forEach(c => c.onclick = () => {
-    $$('#qChips .chip').forEach(x => x.classList.remove('on'));
-    c.classList.add('on'); qtypeSel = c.dataset.q;
-  });
-
-  // 边写边提示：模糊就建议改写，碰到健康/钱/法律就挂一条伴随说明（都不阻断）
-  const showTip = () => {
-    const text = input.value.trim();
-    if (!text) { tip.hidden = true; tip.innerHTML = ''; return; }
-    const major = XD.topicHint(text);
-    const vague = XD.vagueReason(text);
-    let html = '';
-    if (major) html += '<div class="tip-major"><b>' + esc(major.tag) + '</b>' + esc(major.text) + '</div>';
-    if (vague) html += '<div class="tip-rewrite">' + esc(vague) + '</div>';
-    tip.innerHTML = html;
-    tip.hidden = !html;
-  };
-
-  // 问题卡：渐进披露，不展开就只用一句话
-  if (toggle) toggle.onclick = () => {
-    const open = qcard.hidden;
-    qcard.hidden = !open;
-    toggle.setAttribute('aria-expanded', String(open));
-    toggle.classList.toggle('on', open);
-    if (open) { const f = $('input', qcard); if (f) f.focus(); }
-  };
-  const collectCard = () => {
-    const card = XD.blankCard();
-    if (qcard && !qcard.hidden) $$('[data-qc]', qcard).forEach(i => { card[i.dataset.qc] = i.value.trim(); });
-    return card;
-  };
-
-  const doAsk = () => {
-    const text = input.value.trim();
-    if (!text) { input.focus(); toast('先写一句你想问的事'); return; }
-    const card = collectCard();
-    const r = getRt();
-    const castAt = homeCastDate || r.date || new Date();
-    const c = {
-      id: uid(), title: text.length > 28 ? text.slice(0, 28) + '…' : text,
-      desc: text, qType: qtypeSel, castAt: castAt.toISOString(), createdAt: new Date().toISOString(),
-      card, plan: XD.blankPlan(), review: XD.blankReview(),
-      reviewed: false, reviewNote: '', reviewAt: null
+  if (input) {
+    input.oninput = () => {
+      ws.question = input.value;
+      if (tip) {
+        const text = input.value.trim();
+        const major = text ? XD.topicHint(text) : null;
+        const vague = text ? XD.vagueReason(text) : null;
+        let html = '';
+        if (major) html += '<div class="tip-major"><b>' + esc(major.tag) + '</b>' + esc(major.text) + '</div>';
+        if (vague) html += '<div class="tip-rewrite">' + esc(vague) + '</div>';
+        tip.innerHTML = html; tip.hidden = !html;
+      }
     };
-    saveCase(c);
-    renderRecent();
-    location.hash = '#/case/' + c.id;
-    if (r.current === '大六壬') setTimeout(() => openLiuRenDemo(getRt().dl), 180);
-    toast(XD.cardFilled(card) >= 2 ? '已建档：问题卡 + 盘面，记得回来复盘' : '已起课，存入你的档案');
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (ws.selected.length) startWorkspace();
+        else toast('先点选下方 1～2 个法门，再开始推演');
+      }
+    });
+  }
+  $$('#qChips .chip').forEach(c => c.onclick = () => {
+    ws.qType = c.dataset.q;
+    $$('#qChips .chip').forEach(x => x.classList.toggle('on', x === c));
+  });
+  const moreBtn = $('#mpMoreBtn'), moreBox = $('#mpMoreBox');
+  if (moreBtn && moreBox) moreBtn.onclick = () => {
+    ws.moreOpen = moreBox.hidden;
+    moreBox.hidden = !ws.moreOpen;
+    moreBtn.setAttribute('aria-expanded', String(ws.moreOpen));
+    moreBtn.textContent = ws.moreOpen ? '收起补充信息 ▴' : '补充问题卡 / 指定起课时间 ▾';
   };
-  $('#askSend').onclick = doAsk;
-  input.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doAsk(); }
+  $$('[data-qc]').forEach(el => { el.oninput = () => { ws.card[el.dataset.qc] = el.value; }; });
+  const tInput = $('#mpTimeInput');
+  if (tInput) tInput.onchange = () => {
+    const d = new Date(tInput.value);
+    if (isNaN(d.getTime())) { toast('请选择有效的起课时间'); return; }
+    homeCastDate = d;
+    toast('起课时间已定为 ' + fmtDT(d));
+  };
+  const mpNow = $('#mpNowBtn');
+  if (mpNow) mpNow.onclick = () => {
+    homeCastDate = null;
+    if (tInput) tInput.value = fmtLocalInput(new Date());
+    toast('已恢复按此刻时间起课');
+  };
+  $$('[data-pick-method]').forEach(btn => btn.onclick = () => {
+    togglePickMethod(btn.dataset.pickMethod);
+    renderHome();
   });
-  input.addEventListener('input', () => {
-    input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px';
-    showTip();
+  $$('[data-pick-remove]').forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    const i = ws.selected.indexOf(b.dataset.pickRemove);
+    if (i >= 0) ws.selected.splice(i, 1);
+    renderHome();
   });
-
+  const startBtn = $('#mpStartBtn');
+  if (startBtn) startBtn.onclick = () => startWorkspace();
   const dueBtn = $('#dueGo');
   if (dueBtn) dueBtn.onclick = () => { location.hash = '#/history'; };
   const impBtn = $('#impGo');
   if (impBtn) impBtn.onclick = () => { location.hash = '#/important'; };
-
-  // 展开盘面
-  $$('#readZone [data-board]').forEach(b => b.onclick = () => {
-    const name = b.dataset.board;
-    const comp = name === '大六壬' ? getRt().dl : getRt().others[name].comp;
-    if (name === '大六壬') dlBoard(comp); else genericBoard(name, comp);
-  });
-
-  // 胶囊切换 / 懒加载
-  $$('.om-row [data-method]').forEach(btn => btn.onclick = () => switchRtMethod(btn.dataset.method));
 }
-async function switchRtMethod(name) {
-  const r = getRt();
-  if (name === '大六壬') { r.current = '大六壬'; paintRtRead(); return; }
-  const o = r.others[name];
-  if (o.status === 'loading') return;
-  if (o.status !== 'ready') {
-    o.status = 'loading';
-    paintCapsules();
-    const ok = await ensureVendor(name);
-    if (!ok) { o.status = 'idle'; toast(name + ' 排盘库加载失败'); paintCapsules(); return; }
-    try { o.comp = await computeMethod(name, r.date, '其他'); o.status = 'ready'; }
-    catch (e) { o.status = 'error'; toast(name + ' 起盘异常'); paintCapsules(); return; }
+
+/* ---------------- 推演工作台视图（严格只渲染所选法门） ---------------- */
+function freshSimCast(name) { return name === '六爻' || name === '大衍筮法'; }
+
+function renderWsBodyHTML(idx) {
+  const name = ws.selected[idx];
+  const it = ws.items[name];
+  if (!it || it.status === 'loading') return loadingBlock();
+  if (it.status === 'error' || !compOK(it.comp)) {
+    return '<div class="ws-err card"><h3>「' + esc(name) + '」暂时没能起盘</h3><p class="b-note">' + esc(it.error || (it.comp && it.comp.error) || '排盘库加载失败，请重试') + '</p>' +
+      '<button type="button" class="btn primary sm" data-ws-retry="' + esc(name) + '">重试</button></div>';
   }
-  r.current = name;
-  paintRtRead();
-  paintCapsules();
+  const freshPending = it.fresh && !it.freshDone;
+  const comp = it.holder.comp || it.comp;
+  return readingBlock(name, comp, {
+    holder: it.holder, date: it.date || wsCastDate(), qType: ws.qType, context: 'ws:' + name,
+    freshCast: it.fresh, freshDone: it.freshDone,
+    tarotInteractive: name === '塔罗', tarotFlipped: it.tarotFlipped || [],
+    onDone: nc => { it.freshDone = true; }
+  });
 }
-function paintRtRead() {
-  const r = getRt();
-  const z = $('#readZone');
-  if (!z) return;
-  const comp = r.current === '大六壬' ? r.dl : (r.others[r.current] && r.others[r.current].comp);
-  z.innerHTML = comp ? readingBlock(r.current, comp) : loadingBlock();
-  if (window.Fx) Fx.enhance(z);
-  const b = $('[data-board]', z);
-  if (b) b.onclick = () => { if (r.current === '大六壬') dlBoard(r.dl); else genericBoard(r.current, r.others[r.current].comp); };
+
+function mountWsBody(idx) {
+  const box = document.getElementById('wsBody-' + idx);
+  if (!box) return;
+  if (window.XJSimsHost) XJSimsHost.disposeScope(box);
+  box.innerHTML = renderWsBodyHTML(idx);
+  mountSimsIn(box);
 }
-function paintCapsules() {
-  // 重绘胶囊排即可（成本极低）
-  const row = $('.om-row');
-  if (!row) return;
-  const r = getRt();
-  row.innerHTML = METHODS.map(name => {
-    if (name === r.current) return '<span class="m-cap current">' + esc(name) + '</span>';
-    const o = name === '大六壬' ? null : r.others[name];
-    if (!o || o.status === 'idle') return '<button class="m-cap" data-method="' + esc(name) + '"><span class="mini-load">' + esc(name) + ' · 起盘</span></button>';
-    if (o.status === 'loading') return '<span class="m-cap loading"><span class="spin"></span>' + esc(name) + '</span>';
-    if (o.status === 'ready' && compOK(o.comp)) {
-      const t = tendOf(o.comp.plain.tendency);
-      return '<button class="m-cap" data-method="' + esc(name) + '"><span class="dot ' + t.cls + '"></span>' + esc(name) + '</button>';
+
+async function loadWsItem(idx, token) {
+  const name = ws.selected[idx];
+  const it = ws.items[name];
+  if (!it) return;
+  it.status = 'loading';
+  mountWsBody(idx);
+  try {
+    const comp = await computeMethod(name, wsCastDate(), ws.qType);
+    if (token !== ws.loadToken || ws.phase !== 'run') return;
+    it.comp = comp;
+    it.holder.comp = comp;
+    it.date = wsCastDate();
+    it.status = compOK(comp) ? 'ready' : 'error';
+  } catch (e) {
+    if (token !== ws.loadToken || ws.phase !== 'run') return;
+    it.status = 'error';
+    it.error = e && e.message ? e.message : '排盘异常';
+  }
+  mountWsBody(idx);
+}
+
+function loadAllWsItems() {
+  const token = ++ws.loadToken;
+  ws.items = {};
+  ws.selected.forEach(name => {
+    ws.items[name] = {
+      comp: null, holder: { comp: null }, status: 'loading',
+      fresh: freshSimCast(name), freshDone: false,
+      tarotFlipped: name === '塔罗' ? [] : null
+    };
+  });
+  ws.selected.forEach((_, i) => loadWsItem(i, token));
+}
+
+async function startWorkspace() {
+  if (!ws.selected.length) { toast('先点选 1～2 个法门'); return; }
+  ws.question = ($('#askInput') ? $('#askInput').value : ws.question) || '';
+  ws.date = homeCastDate || new Date();
+  ws.phase = 'run';
+  loadAllWsItems();
+  renderHome();
+}
+
+function renderRunHome() {
+  const sel = ws.selected;
+  let h = '<div class="reading-inner ws-view" data-view="home">';
+  h += '<div class="ws-bar">' +
+    '<button type="button" class="btn ghost sm" id="wsBackBtn">‹ 重选法门</button>' +
+    '<div class="ws-bar-methods">' + sel.map((nm, i) =>
+      '<button type="button" class="ws-pill' + (i === 0 ? ' is-main' : '') + '" data-ws-jump="' + i + '">' + esc(nm) + '</button>').join('') + '</div>' +
+    '<div class="ws-bar-right">' +
+      '<label class="ws-time-lab" title="修改起课时刻（主要影响大六壬与奇门遁甲）">时刻 <input type="datetime-local" id="wsTimeInput" value="' + esc(fmtLocalInput(wsCastDate())) + '" step="60"></label>' +
+      '<button type="button" class="btn ghost sm" id="wsSaveBtn">保存这次问事</button>' +
+    '</div></div>' +
+    '<div class="ws-q-row"><span class="ws-q-k">所问</span><input type="text" id="wsQuestionInput" placeholder="补一句你想问的事（可留空，不填也能看通用解读）" value="' + esc(ws.question || '') + '">' +
+    '<span class="ws-q-type">' + esc(ws.qType || '其他') + '</span></div>';
+  if (sel.length === 2) {
+    h += '<p class="ws-pair-note">你选了 2 个法门做对照：下面按顺序各摆一盘，互不干扰；不同方法依据不同，不必强求结论一致。</p>';
+  }
+  h += '<div id="readZone">';
+  sel.forEach((name, i) => {
+    h += '<section class="ws-sec" id="wsSec-' + i + '" data-ws-name="' + esc(name) + '">';
+    if (sel.length === 2) {
+      h += '<div class="ws-sec-head"><span class="ws-sec-badge">法门 ' + (i + 1) + '</span><h3>' + esc(name) + '</h3><span class="ws-sec-sub">' + esc((METHOD_INFO[name] || {}).tag || '') + '</span></div>';
     }
-    return '<button class="m-cap" data-method="' + esc(name) + '"><span class="dot na"></span>' + esc(name) + '</button>';
-  }).join('');
-  $$('.om-row [data-method]').forEach(btn => btn.onclick = () => switchRtMethod(btn.dataset.method));
+    h += '<div class="ws-sec-body" id="wsBody-' + i + '">' + renderWsBodyHTML(i) + '</div>';
+    h += '</section>';
+  });
+  h += '</div>';
+  h += '<p class="stance-note">玄决不预测现实，也不替你做决定。它只是把一套传统观察方式摆在你面前，判断与选择始终是你的。</p>';
+  h += '</div>';
+  return h;
 }
+
+function flipWorkspaceTarot(secIdx, cardIdx) {
+  const name = ws.selected[secIdx];
+  const it = ws.items[name];
+  if (!it || name !== '塔罗' || !it.comp) return;
+  const cards = it.comp.result.cards || [];
+  const c = cards[cardIdx];
+  if (!c) return;
+  it.tarotFlipped = it.tarotFlipped || [];
+  const sec = document.getElementById('wsSec-' + secIdx);
+  if (!sec) return;
+  if (!it.tarotFlipped[cardIdx]) {
+    it.tarotFlipped[cardIdx] = true;
+    revealTarotCardDom(sec, cardIdx, c);
+  }
+  const done = tarotAllFlipped(it.tarotFlipped, cards.length);
+  const th = $('[data-tend-head]', sec), eb = $('[data-explain-body]', sec);
+  if (done) {
+    if (th) th.innerHTML = tendHeadHTML(name, it.holder.comp || it.comp);
+    if (eb) eb.innerHTML = explainBodyHTML(name, it.holder.comp || it.comp, ws.qType);
+  } else {
+    if (th) th.innerHTML = tarotTendHead(it.holder.comp || it.comp, it.tarotFlipped);
+    if (eb) eb.innerHTML = tarotGuideHTML(it.comp.result, it.tarotFlipped);
+  }
+}
+
+async function reshuffleWorkspaceTarot(secIdx) {
+  const name = ws.selected[secIdx];
+  if (name !== '塔罗' || !ws.items[name]) return;
+  const token = ws.loadToken;
+  const it = ws.items[name];
+  it.status = 'loading';
+  mountWsBody(secIdx);
+  try {
+    const comp = await computeMethod('塔罗', new Date(), ws.qType);
+    if (token !== ws.loadToken || ws.phase !== 'run') return;
+    it.comp = comp; it.holder.comp = comp; it.date = new Date();
+    it.tarotFlipped = (comp.result.cards || []).map(() => false);
+    it.status = compOK(comp) ? 'ready' : 'error';
+  } catch (e) { it.status = 'error'; it.error = e && e.message; }
+  mountWsBody(secIdx);
+}
+
+function saveWorkspaceCase() {
+  if (!ws.selected.length) return;
+  ws.question = ($('#wsQuestionInput') ? $('#wsQuestionInput').value : ws.question) || '';
+  for (const name of ws.selected) {
+    const it = ws.items[name];
+    if (!it || it.status === 'loading') { toast('「' + name + '」正在准备，请稍候'); return; }
+    if (it.status !== 'ready' || !it.comp) { toast('「' + name + '」尚未起盘成功，请重试'); return; }
+    if (it.fresh && !it.freshDone) { toast('请先把「' + name + '」摇/抽满六爻，再保存这次解读'); return; }
+    if (name === '塔罗' && !tarotAllFlipped(it.tarotFlipped || [], (it.comp.result.cards || []).length)) {
+      toast('请把塔罗牌全部翻开后，再保存这次解读'); return;
+    }
+  }
+  const snap = {};
+  ws.selected.forEach(name => {
+    const comp = ws.items[name].holder.comp || ws.items[name].comp;
+    const r = comp.result || {};
+    if ((name === '六爻' || name === '大衍筮法') && Array.isArray(r.yaos)) {
+      snap[name] = { vals: r.yaos.map(y => Number(y.val)) };
+    } else if (name === '塔罗' && Array.isArray(r.cards)) {
+      snap[name] = { cards: r.cards, spread: r.spread || 'three', spreadName: r.spreadName || '三牌阵', plain: comp.plain };
+    }
+  });
+  const q = (ws.question || '').trim();
+  const primary = ws.selected[0];
+  const date = wsCastDate();
+  const c = {
+    id: uid(),
+    title: q ? (q.length > 28 ? q.slice(0, 28) + '…' : q) : (primary + (ws.selected.length > 1 ? ' 对照' : '') + ' · ' + fmtMD(date)),
+    desc: q || (ws.selected.join('、') + ' 推演'),
+    qType: ws.qType || '其他',
+    method: primary,
+    methods: ws.selected.slice(),
+    castAt: date.toISOString(),
+    createdAt: new Date().toISOString(),
+    card: Object.assign(XD.blankCard(), ws.card || {}),
+    plan: XD.blankPlan(), review: XD.blankReview(),
+    reviewed: false, reviewNote: '', reviewAt: null,
+    snap
+  };
+  saveCase(c);
+  renderRecent();
+  toast('已保存这次推演，数据与牌面已记入档案');
+  location.hash = '#/case/' + c.id;
+}
+
+function bindRunHome() {
+  const back = $('#wsBackBtn');
+  if (back) back.onclick = () => { ws.phase = 'pick'; renderHome(); };
+  $$('[data-ws-jump]').forEach(b => b.onclick = () => {
+    const sec = document.getElementById('wsSec-' + b.dataset.wsJump);
+    if (sec) sec.scrollIntoView({ behavior: noMotion() ? 'auto' : 'smooth', block: 'start' });
+  });
+  const tInput = $('#wsTimeInput');
+  if (tInput) tInput.onchange = () => {
+    const d = new Date(tInput.value);
+    if (isNaN(d.getTime())) { toast('请选择有效的时间'); return; }
+    homeCastDate = d; ws.date = d;
+    loadAllWsItems();
+    renderHome();
+  };
+  const qIn = $('#wsQuestionInput');
+  if (qIn) qIn.oninput = () => { ws.question = qIn.value; };
+  const saveBtn = $('#wsSaveBtn');
+  if (saveBtn) saveBtn.onclick = saveWorkspaceCase;
+
+  const zone = $('#readZone');
+  if (zone) zone.onclick = e => {
+    const tCard = e.target.closest('.td-card[data-tarot-idx]');
+    if (tCard) {
+      const secEl = tCard.closest('.ws-sec');
+      if (secEl) flipWorkspaceTarot(Number(secEl.id.slice(6)), Number(tCard.dataset.tarotIdx));
+      return;
+    }
+    const reshuffle = e.target.closest('[data-tarot-reshuffle]');
+    if (reshuffle) {
+      const secEl = reshuffle.closest('.ws-sec');
+      if (secEl) reshuffleWorkspaceTarot(Number(secEl.id.slice(6)));
+      return;
+    }
+    const flipAll = e.target.closest('[data-tarot-flip-all]');
+    if (flipAll) {
+      const secEl = flipAll.closest('.ws-sec');
+      const idx = secEl ? Number(secEl.id.slice(6)) : 0;
+      const name = ws.selected[idx], it = ws.items[name];
+      if (it && it.comp) {
+        const cards = it.comp.result.cards || [];
+        cards.forEach((c, i) => {
+          if (!(it.tarotFlipped && it.tarotFlipped[i])) {
+            if (noMotion()) flipWorkspaceTarot(idx, i);
+            else setTimeout(() => flipWorkspaceTarot(idx, i), i * 130);
+          }
+        });
+      }
+      return;
+    }
+    const retry = e.target.closest('[data-ws-retry]');
+    if (retry) {
+      const idx = ws.selected.indexOf(retry.dataset.wsRetry);
+      if (idx >= 0) loadWsItem(idx, ws.loadToken);
+      return;
+    }
+    const demoBtn = e.target.closest('[data-lr-demo-open]');
+    if (demoBtn) {
+      const secEl = demoBtn.closest('.ws-sec');
+      const idx = secEl ? Number(secEl.id.slice(6)) : 0;
+      const it = ws.items[ws.selected[idx]];
+      const cp = it && (it.holder.comp || it.comp);
+      if (cp) openLiuRenDemo(cp);
+      return;
+    }
+    const boardBtn = e.target.closest('[data-board]');
+    if (boardBtn) {
+      const secEl = boardBtn.closest('.ws-sec');
+      const idx = secEl ? Number(secEl.id.slice(6)) : 0;
+      const nm = boardBtn.dataset.board;
+      const it = ws.items[nm];
+      if (it && it.fresh && !it.freshDone) { toast('先把「' + nm + '」摇/抽满六爻，再展开完整盘面'); return; }
+      const cp = it && (it.holder.comp || it.comp);
+      if (!cp) { toast(nm + ' 尚未起盘'); return; }
+      if (nm === '大六壬') dlBoard(cp); else genericBoard(nm, cp);
+    }
+  };
+}
+
+function renderHome() {
+  if (window.XJSimsHost) XJSimsHost.disposeScope(view);
+  view.innerHTML = ws.phase === 'run' ? renderRunHome() : renderPickHome();
+  view.scrollTop = 0; // 切页回到顶部：避免手机点底部「开始推演」后盘面停在屏幕上方不可见
+  cleanupSimsNow();
+  if (ws.phase === 'run') {
+    bindRunHome();
+    ws.selected.forEach((_, i) => mountWsBody(i));
+  } else {
+    bindPickHome();
+  }
+  if (window.Fx) Fx.enhance(view);
+}
+function gzSpan(g) { return '<span style="font-family:var(--serif);letter-spacing:.06em">' + esc(g) + '</span>'; }
+function nc(k, v) { return '<span class="nc"><span class="k">' + esc(k) + '</span><span class="v">' + esc(v) + '</span></span>'; }
+function loadingBlock(name) {
+  return '<div class="reading-head"><span class="method-title">' + esc(name ? name + ' · ' : '') + '准备中</span></div>' +
+    '<p class="verdict" style="font-size:17px;color:var(--ink-3)"><span class="spin" style="display:inline-block;width:15px;height:15px;border:2px solid var(--line-2);border-top-color:var(--clay);border-radius:50%;animation:spin .7s linear infinite;vertical-align:-2px;margin-right:10px"></span>正在按所选法门准备推演场景…</p>';
+}
+
+let qtypeSel = '其他';
 
 /* ---------------- 视图：案例读盘 ----------------
    结果页刻意拆三层：事实（算法算出了什么，可核对）/ 传统解释（这套体系为什么这么看）
@@ -1342,21 +1568,32 @@ function factsOf(name, comp, c) {
     if (R.huGua) out.push(['互卦', R.huGua.name]);
     if (R.bianGua) out.push(['变卦', R.bianGua.name]);
     out.push(['动爻', '第 ' + R.dongLine + ' 爻']);
-  } else if (name === '六爻' && R.benGua) {
+  } else if ((name === '六爻' || name === '大衍筮法') && R.benGua) {
     out.push(['本卦', R.benGua]);
     if (R.bianGua) out.push(['变卦', R.bianGua]);
-    if (R.dongPositions) out.push(['动爻', R.dongPositions.length ? R.dongPositions.join('、') : '无']);
-    if (R.kongWang) out.push(['空亡', R.kongWang]);
+    if (Array.isArray(R.yaos) && R.yaos.length === 6) out.push(['六爻值（初→上）', R.yaos.map(y => y.val).join('·')]);
+    out.push(['起卦方式', name === '大衍筮法' ? '大衍蓍草三变（概率按蓍草法）' : '三枚铜钱摇卦']);
+    out.push(['卦宫', (R.palace || '') + (R.palaceWx ? '（' + R.palaceWx + '）' : '')]);
+    if (R.dongPositions) out.push(['动爻', R.dongPositions.length ? '第 ' + R.dongPositions.join('、') + ' 爻' : '无（静卦）']);
+    if (R.yongShen) out.push(['用神', R.yongShen.target + (R.yongShen.yao ? ' · 临' + R.yongShen.yao.liuQin + ' ' + R.yongShen.yao.gz : '（伏藏）')]);
+    if (R.kongWang) out.push(['旬空', Array.isArray(R.kongWang) ? R.kongWang.join('、') : String(R.kongWang)]);
+    if (R.yuePo && R.yuePo.zhi) out.push(['月破', R.yuePo.zhi]);
+    out.push(['世应', '世' + R.shiLine + '爻 / 应' + R.yingLine + '爻']);
   } else if (name === '塔罗' && Array.isArray(R.cards)) {
     if (R.spreadName) out.push(['牌阵', R.spreadName]);
     R.cards.forEach((cd, i) => {
-      const nm = cd.card && (typeof cd.card === 'string' ? cd.card
-        : (cd.card.name && (cd.card.name.zh || cd.card.name.en)));
-      out.push(['第 ' + (i + 1) + ' 张', (nm || '—') + (cd.reverse ? '（逆）' : '（正）')]);
+      const nm = cd.name || cd.nameZh || (cd.card && (typeof cd.card === 'string' ? cd.card : (cd.card.name && (cd.card.name.zh || cd.card.name.en))));
+      out.push([cd.pos || ('第 ' + (i + 1) + ' 张'), (nm || '—') + (cd.reverse ? '（逆位）' : '（正位）')]);
     });
   } else if (name === '奇门遁甲' && Array.isArray(R.palaces)) {
+    const qs = window.XJExplain && XJExplain.qimenSummary(comp);
     if (R.info && R.info.ju) out.push(['局', R.info.ju]);
-    if (R.targetName && R.targetPal) out.push(['用神宫', R.targetName + ' · ' + R.targetPal.num + ' 宫']);
+    if (qs) {
+      out.push(['值符 / 值使', qs.fu + ' / ' + qs.shi]);
+      out.push(['旬空', qs.kong || '—']);
+      out.push(['用神落宫', qs.targetName + ' · ' + (qs.tPal ? qs.tPal.num + ' 宫' : '未定位')]);
+      out.push(['日干 / 时干落宫', qs.dayGan + ' 在 ' + (qs.dayPal ? qs.dayPal.num + ' 宫' : '—') + '，' + qs.timeGan + ' 在 ' + (qs.timePal ? qs.timePal.num + ' 宫' : '—')]);
+    } else if (R.targetName && R.targetPal) out.push(['用神宫', R.targetName + ' · ' + R.targetPal.num + ' 宫']);
   } else if (name === '小六壬' && Array.isArray(R.positions)) {
     R.positions.forEach(p => out.push([p.k + '宫', p.v]));
   }
@@ -1378,8 +1615,10 @@ function sourcesOf(name, comp) {
 }
 function ruleLine(name) {
   if (name === '大六壬') return '按 ' + settings.dlGuiRen + ' · ' + settings.dlSheHai + ' · ' + settings.yueJiang;
-  if (name === '塔罗') return '按 ' + settings.tarotReverse;
-  return '流派不同，取法会变';
+  if (name === '塔罗') return '按 ' + settings.tarotReverse + ' · 三牌阵（过去 / 现在 / 未来）';
+  if (name === '大衍筮法') return '蓍草四营三变（蓍草概率）起卦 · 六爻纳甲与卦辞解读';
+  if (name === '六爻') return '三枚铜钱摇卦（铜钱概率）· 六爻纳甲，用神随问题类型取';
+  return '流派不同，取法会变；此处按本工具内置规则排盘';
 }
 function layerHead(n, title, sub) {
   return '<div class="layer-h"><span class="layer-n">' + esc(n) + '</span><div><h3>' + esc(title) + '</h3><span>' + esc(sub) + '</span></div></div>';
@@ -1441,15 +1680,25 @@ function renderCase(id) {
   const c = getCase(id);
   if (!c) { renderNotFound(); return; }
   const date = caseCastDate(c);
-  if (!caseCache[id]) caseCache[id] = { '大六壬': { status: 'ready', comp: computeDL(date, c.qType) }, current: '大六壬' };
+  const primary = casePrimaryMethod(c);
+  if (!caseCache[id]) {
+    caseCache[id] = { current: primary };
+    const ic = instantCaseComp(primary, c, date);
+    caseCache[id][primary] = ic ? { status: 'ready', comp: ic } : { status: 'idle' };
+  }
   const cache = caseCache[id];
+  if (!cache[cache.current]) {
+    const ic = instantCaseComp(cache.current, c, date);
+    cache[cache.current] = ic ? { status: 'ready', comp: ic } : { status: 'idle' };
+  }
   const ds = XD.dueState(c);
   const major = XD.topicHint(c.desc);
 
   let h = '<div class="reading-inner" data-view="case">';
   h += '<div class="case-head"><div class="kicker">问事 · ' + esc(c.qType) + '</div>' +
     '<div class="case-q">' + esc(c.desc) + '</div>' +
-    '<div class="case-meta"><span>起课于 <b>' + fmtDT(date) + '</b></span><span>主法 <b>大六壬</b></span>' +
+    '<div class="case-meta"><span>起课于 <b>' + fmtDT(date) + '</b></span>' +
+    (cache.current !== primary ? '<span>当前解读 <b>' + esc(cache.current) + '</b></span><span>本次主法 <b>' + esc(primary) + '</b></span>' : '<span>主法 <b>' + esc(primary) + '</b></span>') +
     '<span>状态 <b class="st-' + ds.state + '">' + esc(ds.label) + '</b></span></div></div>';
 
   if (major) {
@@ -1470,21 +1719,22 @@ function renderCase(id) {
   h += qcardViewHTML(c.card);
 
   // 第 1 层：事实
-  const cur = cache.current === '大六壬' ? cache['大六壬'].comp : (cache[cache.current] && cache[cache.current].comp);
+  const curEntry = cache[cache.current];
+  const cur = curEntry && curEntry.comp;
   const facts = cur ? factsOf(cache.current, cur, c) : [];
   h += '<section class="layer layer-fact">' + layerHead('一', '盘面事实', '算法算出来的，可逐项核对') +
-    '<dl class="fact-grid">' + facts.map(([k, v]) =>
+    '<dl class="fact-grid" data-fact-grid>' + facts.map(([k, v]) =>
       '<div class="fact"><dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd></div>').join('') + '</dl></section>';
 
   // 第 2 层：传统解释
   h += '<section class="layer layer-trad">' + layerHead('二', '传统解释', '这套体系为什么这么看') +
     '<div class="rule-line"><span>' + esc(ruleLine(cache.current)) + '</span>' +
     '<a href="#/settings" class="link-btn">改取法</a></div>' +
-    '<div id="readZone">' + (cur ? readingBlock(cache.current, cur) : loadingBlock()) + '</div>';
+    '<div id="readZone">' + (cur ? readingBlock(cache.current, cur, { holder: cache[cache.current], date, qType: c.qType, context: 'case:' + encodeURIComponent(id) }) : loadingBlock()) + '</div>';
   if (cur) {
     const srcs = sourcesOf(cache.current, cur);
     if (srcs.length) {
-      h += '<div class="src-block"><div class="src-h">依据</div><div class="src-row">' +
+      h += '<div class="src-block" data-src-block><div class="src-h">依据</div><div class="src-row">' +
         srcs.map(s => '<span class="src-chip">' + esc(s) + '</span>').join('') + '</div>' +
         '<p class="layer-note">依据是这套体系内部规则，不等于对现实的验证；不同流派可能给出不同结论。</p></div>';
     }
@@ -1507,7 +1757,7 @@ function renderCase(id) {
   h += caseAskHTML();
 
   // 同刻别法
-  h += '<div class="other-methods"><div class="om-head"><h3>同一时刻 · 别法对照</h3></div><div class="om-row">';
+  h += '<div class="other-methods"><div class="om-head"><h3>同一时刻 · 换个法门对照</h3><span>点选后再起对应的盘，一次只看一种</span></div><div class="om-row">';
   METHODS.forEach(name => {
     if (name === cache.current) { h += '<span class="m-cap current">' + esc(name) + '</span>'; return; }
     const o = cache[name];
@@ -1520,7 +1770,10 @@ function renderCase(id) {
   });
   h += '</div></div></div>';
 
+  if (window.XJSimsHost) XJSimsHost.disposeScope(view);
   view.innerHTML = h;
+  cleanupSimsNow();
+  mountSimsIn(view);
 
   const qcEdit = $('#qcEdit');
   if (qcEdit) qcEdit.onclick = () => editCardModal(c);
@@ -1581,25 +1834,48 @@ function renderCase(id) {
     deleteCase(id); delete caseCache[id]; renderRecent();
     location.hash = '#/history'; toast('已删除');
   });
-  $$('#readZone [data-board]').forEach(b => b.onclick = () => {
-    const nm = b.dataset.board;
-    const cp = nm === '大六壬' ? cache['大六壬'].comp : cache[nm].comp;
-    if (nm === '大六壬') dlBoard(cp); else genericBoard(nm, cp);
-  });
+  bindBoardButtons($('#readZone'), nm => cache[nm] && cache[nm].comp);
   $$('.om-row [data-method]').forEach(btn => btn.onclick = () => switchCaseMethod(id, btn.dataset.method));
+  if (curEntry && curEntry.status === 'idle' && !cur) switchCaseMethod(id, cache.current);
   if (window.Fx) Fx.enhance(view);
+}
+function casePrimaryMethod(c) {
+  if (c && c.method && METHODS.includes(c.method)) return c.method;
+  if (c && c.shushu && METHODS.includes(c.shushu)) return c.shushu;
+  return '大六壬';
+}
+function instantCaseComp(name, c, date) {
+  try {
+    if (name === '大六壬') return computeDL(date, c.qType);
+    const s = c.snap && c.snap[name];
+    if (s && Array.isArray(s.vals) && s.vals.length === 6) {
+      return recomputeFromVals(name, s.vals, date, c.qType, { source: name === '大衍筮法' ? 'dayan-case' : 'case' });
+    }
+    if (name === '塔罗' && s && Array.isArray(s.cards) && s.plain) {
+      return { name: '塔罗', date, result: { cards: s.cards, spread: s.spread || 'three', spreadName: s.spreadName || '三牌阵' }, plain: s.plain };
+    }
+    if (name === '梅花易数') return ShuShu.compute('梅花易数', date);
+    if (name === '小六壬') return ShuShu.compute('小六壬', { date, questionType: c.qType });
+  } catch (e) {}
+  return null;
 }
 async function switchCaseMethod(id, name) {
   const cache = caseCache[id];
   const c = getCase(id);
-  if (name === '大六壬') { cache.current = '大六壬'; renderCase(id); return; }
+  if (!cache || !c) return;
+  if (name === '大六壬') {
+    cache['大六壬'] = { status: 'ready', comp: computeDL(caseCastDate(c), c.qType) };
+    cache.current = '大六壬'; renderCase(id); return;
+  }
+  const inst = instantCaseComp(name, c, caseCastDate(c));
+  if (inst) { cache[name] = { status: 'ready', comp: inst }; cache.current = name; renderCase(id); return; }
   const o = cache[name] || (cache[name] = { status: 'idle' });
   if (o.status === 'loading') return;
-  if (o.status !== 'ready') {
+  if (o.status !== 'ready' || !o.comp) {
     o.status = 'loading'; renderCase(id);
     const ok = await ensureVendor(name);
-    if (!ok) { o.status = 'idle'; toast(name + ' 排盘库加载失败'); renderCase(id); return; }
-    try { o.comp = await computeMethod(name, caseCastDate(c), c.qType); o.status = 'ready'; }
+    if (!ok) { o.status = 'error'; toast(name + ' 排盘库加载失败'); renderCase(id); return; }
+    try { o.comp = await computeMethod(name, caseCastDate(c), c.qType); o.status = compOK(o.comp) ? 'ready' : 'error'; }
     catch (e) { o.status = 'error'; renderCase(id); return; }
   }
   cache.current = name;
@@ -1698,17 +1974,12 @@ async function askCaseCloud(c, cache, paint) {
   const send = $('#caseAskSend'); if (send) send.disabled = true;
   let content = '';
   try {
-    const ensured = await Cloud.ensure();
-    if (ensured.registered) credentialModal(ensured.s, true);
     const msgs = caseAskHist[c.id] || [];
-    const j = await Cloud.req('/v1/ai/chat', {
-      method: 'POST',
-      body: {
-        messages: [{ role: 'system', content: buildCaseSystem(c, cache) }]
-          .concat(msgs.slice(-20).map(m => ({ role: m.role, content: m.content }))),
-        scene: 'decision'
-      }
-    });
+    const j = await aiChatRequest({
+      messages: [{ role: 'system', content: buildCaseSystem(c, cache) }]
+        .concat(msgs.slice(-20).map(m => ({ role: m.role, content: m.content }))),
+      scene: 'decision'
+    }, { onRegistered: s => credentialModal(s, true) });
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
   } catch (e) {
@@ -1721,59 +1992,6 @@ async function askCaseCloud(c, cache, paint) {
   paint();
 }
 
-// 六爻「重摇」：同一时刻重新随机起卦，刷新缓存与当前视图/盘面并重播掷钱动画
-async function replayLiuYao(btn) {
-  if (btn.disabled) return;
-  const toss = btn.closest('.coin-toss');
-  if (!toss) return;
-  const inBoard = !!toss.closest('#board');
-  const m = location.hash.match(/^#\/case\/(.+)$/);
-  let date, qtype, holder, isCurrent;
-  let caseId = null;
-  if (m) {
-    caseId = decodeURIComponent(m[1]);
-    const c = getCase(caseId);
-    const cache = caseCache[caseId];
-    if (!c || !cache || !cache['六爻']) return;
-    date = new Date(c.createdAt); qtype = c.qType;
-    holder = cache['六爻']; isCurrent = cache.current === '六爻';
-  } else {
-    const r = getRt();
-    if (!r.others['六爻']) return;
-    date = r.date; qtype = '其他';
-    holder = r.others['六爻']; isCurrent = r.current === '六爻';
-  }
-  if (!holder.comp) return;
-  btn.disabled = true;
-  try {
-    // 真实三枚铜钱：三字=老阴6(1/8) 两字一背=少阳7(3/8) 一字两背=少阴8(3/8) 三背=老阳9(1/8)
-    const yaos = [];
-    for (let i = 0; i < 6; i++) {
-      let bei = 0;
-      for (let c = 0; c < 3; c++) if (Math.random() < 0.5) bei++;
-      yaos.push({ val: [6, 7, 8, 9][bei] });
-    }
-    const comp = ShuShu.compute('六爻', { date, questionType: qtype, askInfo: { yaos, date, note: '手动重摇' } });
-    holder.comp = comp;
-    if (inBoard && app.classList.contains('board-open')) {
-      genericBoard('六爻', comp); // openBoard 内部会 Fx.enhance 重播动画
-    } else if (isCurrent) {
-      const z = $('#readZone');
-      if (z) {
-        z.innerHTML = readingBlock('六爻', comp);
-        if (window.Fx) Fx.enhance(z);
-        const b = $('[data-board]', z);
-        if (b) b.onclick = () => {
-          if (caseId) { const cache = caseCache[caseId]; genericBoard('六爻', cache['六爻'].comp); }
-          else genericBoard('六爻', getRt().others['六爻'].comp);
-        };
-      }
-    }
-  } catch (e) {
-    toast('重摇失败，请再试一次');
-    btn.disabled = false;
-  }
-}
 // 复盘三问的取值表：弹窗选项、详情回显与行为分布统计共用同一份
 const RV_BASIS = ['帮上了', '部分有用', '没帮上', '没想起来看'];
 const RV_ACTION = ['行动了', '部分行动', '没有行动', '时机还没到'];
@@ -1909,9 +2127,52 @@ const Cloud = {
     return s.replace(/(.{4})(?=.)/g, '$1-');
   },
   genRecovery() { return 'xj-' + this.rand(20); },
-  // 请求统一出口：带超时（避免网络卡死永久转圈）、502/503/504 与网络抖动自动重试一次、
-  // 401 自动续期；register/refresh 传 retry=false 不做自动重试（避免重复建号）。
+  // 请求统一出口：自带 Key（BYOK）优先/回落策略在此收口，四处 /v1/ai/chat 调用点零改动全部受益。
   async req(path, opts, retry) {
+    opts = opts || {};
+    const isChat = path === '/v1/ai/chat';
+    const D = (isChat && typeof window !== 'undefined') ? window.XJAiDirect : null;
+    const dcfg = (D && typeof D.load === 'function') ? D.load() : null;
+    const canByok = !!(D && dcfg && D.isEnabled(dcfg));
+
+    // 用户选择「优先用自己的 Key」：先直连，失败再试云端
+    if (canByok && dcfg.mode === 'byok_first' && retry !== false) {
+      try { return await D.chat(opts.body || {}, { signal: opts.signal }); }
+      catch (byokErr) {
+        if (byokErr && byokErr.code === 'aborted') throw byokErr;
+        try { return await this._reqCloud(path, opts, retry); }
+        catch (cloudErr) { throw D.mergeErrors(byokErr, cloudErr); }
+      }
+    }
+
+    try {
+      return await this._reqCloud(path, opts, retry);
+    } catch (cloudErr) {
+      // 默认「云端优先」：云端欠费/未配置/超时/连接失败时，若本机配了 Key 且开了自动回落，自动切直连
+      if (canByok && dcfg.mode === 'auto' && dcfg.autoFallback !== false && retry !== false) {
+        try { return await D.chat(opts.body || {}, { signal: opts.signal }); }
+        catch (byokErr) {
+          if (byokErr && byokErr.code === 'aborted') throw byokErr;
+          throw D.mergeErrors(cloudErr, byokErr);
+        }
+      }
+      // 没配自带 Key 时，给出明确的下一步指引（设置页可填自己的 Key 直连）
+      if (isChat && !canByok && cloudErr && !cloudErr._byokHinted) {
+        const c = cloudErr.code;
+        const hintable = c === 'upstream_quota_exceeded' || c === 'ai_not_configured' || c === 'upstream_unauthorized' ||
+          c === 'upstream_not_found' || c === 'route_not_found' || c === 'ai_proxy_disabled' ||
+          [0, 404, 502, 503, 504].indexOf(cloudErr.status) >= 0;
+        if (hintable && !/设置/.test(cloudErr.message)) {
+          cloudErr.message = cloudErr.message + ' 也可在「设置 → AI 模型」填入自己的模型 Key 直连使用。';
+          cloudErr._byokHinted = true;
+        }
+      }
+      throw cloudErr;
+    }
+  },
+  // 云端请求实现：带超时（避免网络卡死永久转圈）、502/503/504 与网络抖动自动退避重试、
+  // 401 自动续期；register/refresh 传 retry=false 不做盲目重复（由 ensure 外层按错误类型安全重试）。
+  async _reqCloud(path, opts, retry) {
     opts = opts || {};
     const s = this.all();
     const headers = {};
@@ -1921,8 +2182,8 @@ const Cloud = {
     const method = opts.method || 'GET';
     const isChat = path === '/v1/ai/chat';
     const isKb = path === '/v1/kb/search';
-    const timeoutMs = opts.timeoutMs || (isChat ? 90000 : (isKb ? 25000 : 30000));
-    const maxAttempts = (retry === false) ? 1 : ((isChat || isKb || method === 'GET') ? 2 : 1);
+    const timeoutMs = opts.timeoutMs || (isChat ? 120000 : (isKb ? 25000 : 30000));
+    const maxAttempts = (retry === false) ? 1 : ((isChat || isKb || method === 'GET') ? 3 : 1);
 
     let lastErr = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1940,12 +2201,12 @@ const Cloud = {
       } catch (e) {
         clearTimeout(timer);
         if (opts.signal) opts.signal.removeEventListener('abort', onOuterAbort);
-        const aborted = (e && e.name === 'AbortError') || (opts.signal && opts.signal.aborted);
-        const err = new Error(aborted ? '请求超时，请检查网络后重试。' : '网络连接失败，请检查网络后重试。');
-        err.status = 0; err.code = aborted ? 'timeout' : 'network';
-        if (attempt + 1 < maxAttempts && !(opts.signal && opts.signal.aborted)) {
+        const outerAborted = !!(opts.signal && opts.signal.aborted);
+        const err = new Error(outerAborted ? '已取消本次请求。' : ((e && e.name === 'AbortError') ? '请求超时，请检查网络后重试。' : '网络连接失败，请检查网络后重试。'));
+        err.status = 0; err.code = outerAborted ? 'aborted' : ((e && e.name === 'AbortError') ? 'timeout' : 'network');
+        if (attempt + 1 < maxAttempts && !outerAborted) {
           lastErr = err;
-          await new Promise(r => setTimeout(r, 600));
+          await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
           continue;
         }
         throw err;
@@ -1955,14 +2216,16 @@ const Cloud = {
       let j = null;
       try { j = txt ? JSON.parse(txt) : null; } catch (e) { j = { raw: txt }; }
       if (res.status === 401 && retry !== false && s && s.refresh) {
-        const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: s.refresh }, timeoutMs: 20000 }, false);
+        const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: s.refresh }, timeoutMs: 65000 }, false);
         s.access = rj.access; s.refresh = rj.refresh; this.save(s);
-        return this.req(path, opts, false);
+        return this._reqCloud(path, opts, false);
       }
       if (!res.ok) {
         const code = j && j.error;
-        if (attempt + 1 < maxAttempts && [502, 503, 504].includes(res.status)) {
-          await new Promise(r => setTimeout(r, 600));
+        // 429（本站每分钟限流除外，429 里有 rate_limited 是明确限流；其余 502/503/504）与 5xx 可退避重试
+        const retriableStatus = [502, 503, 504].indexOf(res.status) >= 0 && code !== 'upstream_quota_exceeded';
+        if (attempt + 1 < maxAttempts && retriableStatus) {
+          await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
           continue;
         }
         const msg = ({
@@ -1972,6 +2235,8 @@ const Cloud = {
           ai_not_configured: '站长尚未配置模型，AI 问答暂不可用。',
           ai_no_video_model: '当前场景没有可用的模型，AI 问答暂不可用。',
           ai_proxy_disabled: '云端 AI 暂未开启。',
+          route_not_found: '云端接口暂未接通（服务桥未就绪）。',
+          upstream_bridge_unreachable: '云端后端正在唤醒或暂时连不上，请稍后重试。',
           upstream_timeout: '模型响应超时，请稍后重试。',
           upstream_unreachable: '连不上模型服务，请稍后重试。',
           upstream_unauthorized: '模型服务鉴权失败，请联系站长检查配置。',
@@ -1980,6 +2245,7 @@ const Cloud = {
           upstream_rate_limited: '模型服务限流中，请稍后再试。',
           upstream_error: '模型服务开小差了，请稍后重试。',
           upstream_rejected: '模型服务拒绝了这次请求，请换个问法。',
+          upstream_context_length: '提问内容超出模型上下文长度，请精简后再试。',
           upstream_bad_shape: '模型返回的格式不对，请稍后重试。',
           upstream_empty: '模型这次没有给出内容，请换个问法再试一次。',
           upstream_too_large: '这次内容超出模型长度限制，请精简后再试。',
@@ -1987,42 +2253,102 @@ const Cloud = {
           logged_out: '云端会话已失效，请重新连接。',
           ai_disabled: '云端 AI 暂未开启。'
         })[code] || (res.status === 429 ? '请求过于频繁，请稍候再试。' :
-          res.status === 503 ? '云端 AI 暂未开启。' :
+          res.status === 503 ? '云端服务正在唤醒或暂不可用，请稍后重试。' :
           (res.status === 401 || res.status === 403) ? '云端会话已失效，请重新连接。' :
           res.status >= 500 ? '云端服务异常，请稍后重试。' : '云端 AI 调用失败，请稍后重试。');
-        const err = new Error(msg); err.status = res.status; err.code = code; throw err;
+        const err = new Error(msg); err.status = res.status; err.code = code; err.body = j; throw err;
       }
       return j;
     }
     throw lastErr || new Error('网络连接失败，请检查网络后重试。');
   },
-  // 应用启动时预热一次云端（Render 免费实例冷启动需要 20–60 秒）：
-  // 提前唤醒后，用户第一次点 AI 问答不必等冷启动。
+  // 应用启动时预热一次云端（Render 免费实例冷启动需要 20–60 秒）：打 /health 提前唤醒后端。
   warmup() {
     if (this._warm) return;
     this._warm = true;
-    try { fetch('/v1/kb/status', { method: 'GET', cache: 'no-store' }).catch(() => {}); } catch (e) {}
+    try { fetch('/health', { method: 'GET', cache: 'no-store' }).catch(() => {}); } catch (e) {}
   },
+  // 建立云端会话（带 Render 冷启动容错）：
+  //   - refresh 只对超时/网络/5xx 重试（401 刷新令牌失效立即换 unlock，绝不拿失效 refresh 连刷）；
+  //   - refresh 在 5xx/超时耗尽后若有 cur.token 先走 unlock 恢复同一账号，绝不覆盖老账号去新建号；
+  //   - register 超时/5xx 允许退避重试（20s→65s 覆盖 Render 冷启动）；若上一次实际已建号导致 409 token_taken，
+  //     自动用同一个 token 调 unlock 把会话领回来，彻底解开「建号成功但响应超时后永远登不上」的死结。
   async ensure() {
     const s = this.all();
     if (s && s.access) return { s, registered: false };
-    // 单飞：页面刚打开时可能同时发起多条 AI 请求，不能各自注册出一个新账号
     if (this._ensuring) return this._ensuring;
     this._ensuring = (async () => {
+      const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+      // 429（全局限流中间件在进 handler 前拒绝，refresh 不会被轮换作废）与 5xx/断网一样允许退避重试
+      const transient = e => !!(e && (e.status === 0 || e.status === 429 || (e.status >= 500 && e.status <= 599)));
       const cur = this.all();
+
       if (cur && cur.refresh) {
-        try {
-          const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: cur.refresh }, timeoutMs: 20000 }, false);
-          const saved = Object.assign({}, cur, { access: rj.access, refresh: rj.refresh });
-          this.save(saved);
-          return { s: saved, registered: false };
-        } catch (e) { /* 续期失败则重新注册 */ }
+        let lastErr = null;
+        for (let i = 0; i < 3; i++) {
+          try {
+            const rj = await this.req('/v1/auth/refresh', { method: 'POST', body: { refresh: cur.refresh }, timeoutMs: 65000 }, false);
+            const saved = Object.assign({}, cur, { access: rj.access, refresh: rj.refresh });
+            this.save(saved);
+            return { s: saved, registered: false };
+          } catch (e) {
+            lastErr = e;
+            if (!transient(e)) break; // 401/403 立即跳出，走 unlock / 重新登录
+            if (i < 2) await sleepMs(1800 * (i + 1));
+          }
+        }
+        // 刷新因网络/5xx 一直失败时，绝不能直接注册新号覆盖本地 cur（会把原账号数据丢掉）
+        if (lastErr && transient(lastErr) && !(cur && cur.token)) throw lastErr;
       }
-      const token = this.genToken(), recovery = this.genRecovery();
-      const j = await this.req('/v1/auth/register', { method: 'POST', body: { token, recovery, deviceName: 'web' }, timeoutMs: 20000 }, false);
-      const saved = { token, recovery, access: j.access, refresh: j.refresh, userId: j.userId, at: Date.now() };
-      this.save(saved);
-      return { s: saved, registered: true };
+
+      // 本地存有同步令牌时优先 unlock 恢复原账号（比重新注册好，云端数据不丢）
+      if (cur && cur.token) {
+        for (let i = 0; i < 2; i++) {
+          try {
+            const uj = await this.req('/v1/auth/unlock', { method: 'POST', body: { token: cur.token, deviceName: 'web' }, timeoutMs: 65000 }, false);
+            const saved = Object.assign({}, cur, { access: uj.access, refresh: uj.refresh });
+            this.save(saved);
+            return { s: saved, registered: false };
+          } catch (e) {
+            if (!transient(e)) break; // bad_token 说明令牌已失效（如找回轮换过），走新建账号
+            if (i === 0) await sleepMs(2000);
+            else throw e;
+          }
+        }
+      }
+
+      let token = this.genToken(), recovery = this.genRecovery();
+      let lastRegErr = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const j = await this.req('/v1/auth/register', { method: 'POST', body: { token, recovery, deviceName: 'web' }, timeoutMs: 65000 }, false);
+          const saved = { token, recovery, access: j.access, refresh: j.refresh, userId: j.userId, at: Date.now() };
+          this.save(saved);
+          return { s: saved, registered: true };
+        } catch (e) {
+          lastRegErr = e;
+          const errCode = (e && (e.code || (e.body && e.body.error))) || '';
+          if (errCode === 'token_taken') {
+            // 上一次请求可能已在服务端建号成功、只是响应丢了 —— 用同一 token 解锁拿回会话
+            try {
+              const uj = await this.req('/v1/auth/unlock', { method: 'POST', body: { token, deviceName: 'web' }, timeoutMs: 65000 }, false);
+              const saved = { token, recovery, access: uj.access, refresh: uj.refresh, userId: uj.userId, at: Date.now() };
+              this.save(saved);
+              return { s: saved, registered: false };
+            } catch (ue) {
+              // 极小概率撞到了别人的随机 token（unlock 401）→ 换一把全新随机 token 重新注册
+              token = this.genToken(); recovery = this.genRecovery();
+              if (attempt < 3) { await sleepMs(1200); continue; }
+              throw ue;
+            }
+          }
+          if (transient(e) || (e && e.status === 429)) {
+            if (attempt < 3) { await sleepMs(2000 + attempt * 2000); continue; }
+          }
+          throw e;
+        }
+      }
+      throw lastRegErr || new Error('云端连接失败，请稍后重试。');
     })().finally(() => { this._ensuring = null; });
     return this._ensuring;
   }
@@ -2030,6 +2356,30 @@ const Cloud = {
 // engines/classics.js 的 searchVector 走 window.Cloud 才能带上鉴权；不挂载就退化成裸 fetch，
 // /v1/kb/search 改鉴权后会 401，向量检索静默失效。
 window.Cloud = Cloud;
+// AI 对话统一入口：优先用云端会话（必要时自动注册/恢复），同时支持「自带 Key 优先」与「云端失败自动切自带 Key」。
+// 四处问答（案例追问 / 合婚 / 命盘问对 / 时课问对）共用此入口，避免 ensure 失败时绕过 BYOK 兜底。
+async function aiChatRequest(body, opts) {
+  opts = opts || {};
+  const D = typeof window !== 'undefined' ? window.XJAiDirect : null;
+  const dcfg = (D && D.load) ? D.load() : null;
+  const canByok = !!(D && dcfg && D.isEnabled(dcfg));
+  if (canByok && dcfg.mode === 'byok_first') {
+    return await D.chat(body, { signal: opts.signal });
+  }
+  try {
+    const ensured = await Cloud.ensure();
+    if (ensured.registered && opts.onRegistered) opts.onRegistered(ensured.s);
+    return await Cloud.req('/v1/ai/chat', { method: 'POST', body, signal: opts.signal });
+  } catch (e) {
+    if (canByok && dcfg.mode === 'auto' && dcfg.autoFallback !== false && !(e && e.byokError) &&
+        !(e && e.code && String(e.code).indexOf('byok_') === 0)) {
+      try { return await D.chat(body, { signal: opts.signal }); }
+      catch (be) { throw D.mergeErrors(e, be); }
+    }
+    throw e;
+  }
+}
+
 // 成功响应带 remaining 时才显示今日剩余次数；服务端没返回就不显示
 function quotaText(j) {
   const n = j && typeof j.remaining === 'number' && isFinite(j.remaining) ? j.remaining : null;
@@ -2559,9 +2909,7 @@ async function runHehunAI(isFollow) {
   if (!hh.aiText) body.innerHTML = '<div class="hh-ai-pending">正在生成…</div>';
   const msgs = [{ role: 'system', content: hehunSystemPrompt() }, { role: 'user', content: buildHehunContext() }].concat(hh.chat.slice(-10));
   try {
-    const ensured = await Cloud.ensure();
-    if (ensured.registered) credentialModal(ensured.s, true);
-    const j = await Cloud.req('/v1/ai/chat', { method: 'POST', body: { messages: msgs, scene: 'decision' } });
+    const j = await aiChatRequest({ messages: msgs, scene: 'decision' }, { onRegistered: s => credentialModal(s, true) });
     const content = (j && j.content || '').trim();
     if (content) {
       hh.aiText = content;
@@ -2793,9 +3141,7 @@ async function askCloud() {
 
   let content = '';
   try {
-    const ensured = await Cloud.ensure();
-    if (ensured.registered) credentialModal(ensured.s, true);
-    setChatStatus(true, '已连接');
+    setChatStatus(true, '正在连接…');
     const history = getChat().slice(-20).map(m => ({ role: m.role, content: m.content }));
     // 向量知识库：用最近一条用户提问检索古籍，作为参考注入（失败静默）
     let ragBlock = '';
@@ -2809,14 +3155,15 @@ async function askCloud() {
         }
       }
     } catch (e) { /* 检索失败不影响对话 */ }
-    const j = await Cloud.req('/v1/ai/chat', {
-      method: 'POST',
-      body: { messages: [{ role: 'system', content: buildMingSystem() + ragBlock }].concat(history), scene: 'lifetime' }
-    });
+    const j = await aiChatRequest(
+      { messages: [{ role: 'system', content: buildMingSystem() + ragBlock }].concat(history), scene: 'lifetime' },
+      { onRegistered: s => credentialModal(s, true) }
+    );
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
     const q = quotaText(j);
-    setChatStatus(true, q ? '已连接 · ' + q : '已连接');
+    const via = (j && j.source === 'byok') ? ('自带 Key · ' + (j.model || '直连')) : '云端';
+    setChatStatus(true, '已连接（' + via + '）' + (q ? ' · ' + q : ''));
   } catch (e) {
     content = '⚠ ' + (e.message || '云端连接失败，请稍后重试。') + '\n\n命盘本身已完整保存在本机；你也可以稍后在网络正常时继续问对。';
   }
@@ -3023,9 +3370,7 @@ async function askRtCloud() {
 
   let content = '';
   try {
-    const ensured = await Cloud.ensure();
-    if (ensured.registered) credentialModal(ensured.s, true);
-    setRtStatus(true, '已连接');
+    setRtStatus(true, '正在连接…');
     const history = getRtChat(key).slice(-20).map(m => ({ role: m.role, content: m.content }));
     // 向量知识库：用最近一条用户提问检索古籍，作为「参考」注入系统提示（失败静默，不阻塞对话）
     let ragBlock = '';
@@ -3040,14 +3385,15 @@ async function askRtCloud() {
       }
     } catch (e) { /* 检索失败不影响对话 */ }
     // scene 交给服务端按场景补默认档位/采样参数（见 server/lib/scene.js）
-    const j = await Cloud.req('/v1/ai/chat', {
-      method: 'POST',
-      body: { messages: [{ role: 'system', content: buildRtSystem() + ragBlock }].concat(history), scene: 'realtime' }
-    });
+    const j = await aiChatRequest(
+      { messages: [{ role: 'system', content: buildRtSystem() + ragBlock }].concat(history), scene: 'realtime' },
+      { onRegistered: s => credentialModal(s, true) }
+    );
     content = (j && j.content || '').trim();
     if (!content) content = '云端这次没有给出有效回复，请换个问法再试一次。';
     const q = quotaText(j);
-    setRtStatus(true, q ? '已连接 · ' + q : '已连接');
+    const via = (j && j.source === 'byok') ? ('自带 Key · ' + (j.model || '直连')) : '云端';
+    setRtStatus(true, '已连接（' + via + '）' + (q ? ' · ' + q : ''));
   } catch (e) {
     content = '⚠ ' + (e.message || '云端连接失败，请稍后重试。') + '\n\n这一课的盘面已在本机排好；网络恢复后可以继续追问。';
   }
@@ -3432,6 +3778,40 @@ function renderSettings() {
   h += '<div class="set-sec"><h3>外观</h3><div class="set-row"><div class="set-main"><div class="set-t">深色模式</div><div class="set-d">暖纸 / 暖墨双主题，随时切换</div></div>' +
     '<button class="switch' + (s.theme === 'dark' ? ' on' : '') + '" id="swTheme" aria-label="深色模式"></button></div></div>';
 
+  // AI 模型配置：云端状态透明可见 + 自带 Key 直连兜底（Key 只存本机浏览器）
+  const D = window.XJAiDirect;
+  if (D && D.PRESETS) {
+    const dc = D.load();
+    const presetOpts = Object.keys(D.PRESETS).map(k => '<option value="' + esc(k) + '"' + (dc.provider === k ? ' selected' : '') + '>' + esc(D.PRESETS[k].label) + '</option>').join('');
+    const modeLabel = dc.mode === 'byok_first' ? '优先使用自带 Key（自带 Key 失败再试云端）' : (dc.mode === 'off' ? '已关闭自带 Key（仅使用云端）' : '云端优先，失败自动切自带 Key');
+    h += '<div class="set-sec" id="aiModelSec"><h3>AI 模型（云端与自带 Key）</h3>' +
+      '<div class="sec-d">默认优先使用云端免费模型；当云端欠费、限流或未配置时，如果你在这里填入了自己的 API Key，系统会自动切换直连。' +
+      '<b>Key 只保存在当前浏览器 localStorage</b>，直连时只发给你填写的模型厂商，不经过玄决服务器。</div>' +
+      '<div class="set-row" style="display:block"><div class="set-t">当前状态</div>' +
+      '<div class="set-d" id="aiCloudStatus">正在检测云端连接…</div>' +
+      '<div class="set-d" id="aiByokStatus">自带 Key：' + esc(D.isEnabled(dc) ? ('已启用（' + dc.model + '）· ' + modeLabel) : '未配置 · ' + modeLabel) + '</div></div>' +
+      '<div class="ai-cfg-grid">' +
+      '<label class="ai-f"><span>服务商预设</span><select id="aiProvider">' + presetOpts + '</select></label>' +
+      '<label class="ai-f"><span>接口协议</span><select id="aiProtocol"><option value="openai"' + (dc.protocol !== 'anthropic' ? ' selected' : '') + '>OpenAI 兼容</option><option value="anthropic"' + (dc.protocol === 'anthropic' ? ' selected' : '') + '>Anthropic</option></select></label>' +
+      '<label class="ai-f ai-f-wide"><span>Base URL</span><input type="text" id="aiBaseUrl" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com/v1" value="' + esc(dc.baseUrl) + '"></label>' +
+      '<label class="ai-f"><span>模型名（Model ID）</span><input type="text" id="aiModel" autocomplete="off" spellcheck="false" placeholder="如 deepseek-chat / glm-4-flash" value="' + esc(dc.model) + '"></label>' +
+      '<label class="ai-f"><span>API Key（本机 Ollama 可留空）</span><div style="display:flex;gap:8px"><input type="password" id="aiKey" autocomplete="off" spellcheck="false" placeholder="粘贴你的 sk-... Key" value="' + esc(dc.apiKey) + '" style="flex:1;min-width:0"><button type="button" class="btn ghost sm" id="aiToggleKey" style="flex:none">显示</button></div></label>' +
+      '<label class="ai-f ai-f-wide"><span>调用方式</span><select id="aiMode">' +
+        '<option value="auto"' + (dc.mode === 'auto' ? ' selected' : '') + '>云端优先，失败自动用自带 Key</option>' +
+        '<option value="byok_first"' + (dc.mode === 'byok_first' ? ' selected' : '') + '>优先使用我的 Key 直连</option>' +
+        '<option value="off"' + (dc.mode === 'off' ? ' selected' : '') + '>关闭自带 Key（只用云端）</option>' +
+      '</select></label>' +
+      '</div>' +
+      '<div class="set-d" id="aiPresetHint" style="margin-top:8px"></div>' +
+      '<div class="btn-row" style="margin-top:12px;display:flex;flex-wrap:wrap;gap:10px">' +
+      '<button type="button" class="btn primary sm" id="aiSaveBtn">保存</button>' +
+      '<button type="button" class="btn ghost sm" id="aiTestBtn">测试连接</button>' +
+      '<button type="button" class="btn ghost sm" id="aiCheckCloudBtn">检测云端</button>' +
+      '<button type="button" class="btn ghost sm" id="aiClearBtn">清除本机 Key</button></div>' +
+      '<div class="set-d" id="aiTestOut" style="margin-top:10px;white-space:pre-wrap;line-height:1.6"></div>' +
+      '</div>';
+  }
+
   h += '<div class="set-sec"><h3>排盘口径</h3><div class="sec-d">仅影响起课算法取值。这些选项本身就是「规则存在分歧」的证据：同一个时刻，换一种取法，结论会不同。没有哪一种是唯一正确的。</div>';
   h += '<div class="set-row"><div class="set-main"><div class="set-t">大六壬贵人</div></div>' + sel('dlGuiRen', ['昼夜贵人', '夜贵人', '甲戊庚牛羊']) + '</div>';
   h += '<div class="set-row"><div class="set-main"><div class="set-t">涉害取法</div></div>' + sel('dlSheHai', ['涉害取深', '涉害取孟仲季']) + '</div>';
@@ -3481,6 +3861,109 @@ function renderSettings() {
   if (impBtn && impFile) {
     impBtn.onclick = () => { impFile.value = ''; impFile.click(); };
     impFile.onchange = () => { const f = impFile.files && impFile.files[0]; if (f) importBackupFile(f); };
+  }
+
+  // ---- AI 模型设置绑定 ----
+  if (D && D.PRESETS && $('#aiProvider')) {
+    const provSel = $('#aiProvider'), protoSel = $('#aiProtocol'), baseInp = $('#aiBaseUrl'),
+      modelInp = $('#aiModel'), keyInp = $('#aiKey'), modeSel = $('#aiMode'), outEl = $('#aiTestOut');
+    const showHint = () => {
+      const p = D.PRESETS[provSel.value];
+      const h = $('#aiPresetHint');
+      if (h && p) h.textContent = p.hint || '';
+    };
+    showHint();
+    provSel.onchange = () => {
+      const p = D.PRESETS[provSel.value];
+      if (p) { protoSel.value = p.protocol; baseInp.value = p.baseUrl; modelInp.value = p.model; }
+      showHint();
+    };
+    const readForm = () => ({
+      provider: provSel.value, protocol: protoSel.value,
+      baseUrl: baseInp.value.trim(), model: modelInp.value.trim(), apiKey: keyInp.value.trim(),
+      mode: modeSel.value, autoFallback: true
+    });
+    const refreshByokLine = () => {
+      const cfg = D.load();
+      const label = cfg.mode === 'byok_first' ? '优先自带 Key' : (cfg.mode === 'off' ? '已关闭自带 Key' : '云端优先，失败自动切自带 Key');
+      const el = $('#aiByokStatus');
+      if (el) el.textContent = '自带 Key：' + (D.isEnabled(cfg) ? ('已启用（' + cfg.model + '）· ' + label) : '未配置 · ' + label);
+    };
+    $('#aiToggleKey').onclick = () => {
+      const isPw = keyInp.type === 'password';
+      keyInp.type = isPw ? 'text' : 'password';
+      $('#aiToggleKey').textContent = isPw ? '隐藏' : '显示';
+    };
+    $('#aiSaveBtn').onclick = () => {
+      const cfg = readForm();
+      D.save(cfg); refreshByokLine();
+      if (modeSel.value !== 'off' && cfg.baseUrl && cfg.model && !cfg.apiKey && !D.isLocalUrl(cfg.baseUrl)) {
+        toast('已保存，但 API Key 为空，直连暂不会生效');
+      } else {
+        toast('AI 模型设置已保存在本机浏览器');
+      }
+    };
+    $('#aiClearBtn').onclick = () => {
+      D.clear();
+      baseInp.value = ''; modelInp.value = ''; keyInp.value = ''; modeSel.value = 'auto';
+      provSel.value = 'deepseek'; protoSel.value = 'openai';
+      baseInp.value = D.PRESETS.deepseek.baseUrl; modelInp.value = D.PRESETS.deepseek.model;
+      showHint(); refreshByokLine();
+      outEl.textContent = '已清除本机保存的 Key（不影响云端配置）。';
+    };
+    $('#aiTestBtn').onclick = async () => {
+      const cfg = readForm();
+      if (!cfg.baseUrl || !cfg.model || (!cfg.apiKey && !D.isLocalUrl(cfg.baseUrl))) {
+        outEl.textContent = '请先填好 Base URL、模型名与 API Key 再测试。';
+        return;
+      }
+      const btn = $('#aiTestBtn'); btn.disabled = true;
+      outEl.textContent = '正在连接 ' + cfg.baseUrl + ' 的 ' + cfg.model + ' …';
+      const t0 = Date.now();
+      try {
+        const r = await D.chat({ messages: [{ role: 'user', content: '请回复两个字：在的' }], max_tokens: 80 }, { cfg, timeoutMs: 60000 });
+        outEl.textContent = '✓ 连接成功（' + (Date.now() - t0) + ' ms，模型 ' + (r.model || cfg.model) + '）\n模型回复：' + String(r.content || '').slice(0, 120) + '\n\n提示：点击「保存」后，提问与问对时即可自动使用。';
+      } catch (e) {
+        outEl.textContent = '✗ 连接未通过：' + (e && e.message ? e.message : String(e));
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    const checkCloud = async () => {
+      const cs = $('#aiCloudStatus');
+      if (!cs) return;
+      cs.textContent = '正在检测云端连接（首次唤醒免费服务器可能需要 20–50 秒）…';
+      try {
+        const hr = await fetch('/health', { cache: 'no-store' });
+        const hj = await hr.json().catch(() => null);
+        const reachable = hr.ok && hj && hj.ok;
+        let cfgInfo = null;
+        // 只在已有云会话时查模型配置，不因为「打开设置页」就静默注册新账号（保留首次提问展示备份凭证的时机）
+        if (Cloud.isLoggedIn()) {
+          try {
+            cfgInfo = await Cloud.req('/v1/ai/config', { timeoutMs: 70000 });
+          } catch (e) { /* 下面按健康检查如实展示 */ }
+        }
+        if (cfgInfo) {
+          const parts = [];
+          if (cfgInfo.site_key_available) parts.push('站长内置');
+          if (cfgInfo.pool_available) parts.push('模型池');
+          if (cfgInfo.source === 'user') parts.push('账号自存');
+          const modeTxt = (cfgInfo.usable || cfgInfo.configured) && parts.length
+            ? ('云端模型已配置（来源：' + parts.join(' + ') + '）')
+            : ((cfgInfo.usable || cfgInfo.configured) ? '云端模型已配置' : '云端接口在线，但站长尚未配置可用模型 Key（模型池与 AI_SITE_KEY 均为空）—— 建议填入下方自带 Key 使用');
+          cs.textContent = modeTxt + '；后端健康：正常。';
+        } else if (reachable) {
+          cs.textContent = '云端服务桥与后端在线（健康检查通过）' + (Cloud.isLoggedIn() ? '' : '；点「检测云端」可进一步检查模型池是否已配好 Key') + '。';
+        } else {
+          cs.textContent = '云端暂时未连上（HTTP ' + hr.status + '）。若已填自带 Key，问答时会自动切换直连兜底。';
+        }
+      } catch (e) {
+        cs.textContent = '云端暂时连不上（' + (e.message || '网络异常') + '）。若已填自带 Key，问答时会自动切换直连兜底。';
+      }
+    };
+    $('#aiCheckCloudBtn').onclick = () => { checkCloud().catch(() => {}); };
+    checkCloud().catch(() => {});
   }
 }
 
@@ -3677,10 +4160,12 @@ function applyTheme() {
 
 /* ---------------- 路由 ---------------- */
 function route() {
+  if (window.XJSimsHost && XJSimsHost.isFullscreenOpen()) XJSimsHost.closeFullscreen();
   closeLiuRenDemo();
   // 离开案例页前先落盘判断草稿（切页也会丢输入）
   if (_flushPlan) { const f = _flushPlan; _flushPlan = null; f(); }
   closeBoard();
+  cleanupSimsNow();
   closeRailOnNarrow();
   // 阅读台是内部滚动容器，换页要回到顶部，否则会停在上一页的滚动位置
   const rd = $('.reading');
@@ -3705,7 +4190,7 @@ function route() {
   else if (hash === '#/history') { setNav('history'); guard('复盘', () => renderHistory()); }
   else if (hash === '#/important') { setNav('important'); guard('重要日期', () => renderImportant()); }
   else if (hash === '#/settings') { setNav('settings'); guard('设置', () => renderSettings()); }
-  else { location.hash = '#/home'; setNav('home'); guard('首页', () => renderHome()); }
+  else { ws.phase = 'pick'; location.hash = '#/home'; setNav('home'); guard('首页', () => renderHome()); }
 }
 
 /* ---------------- 时钟 ---------------- */
@@ -3750,7 +4235,7 @@ function tickClock() {
 let clockTimer = setInterval(() => {
   tickClock();
   // 跨时辰自动刷新此刻课（仅当停留在时课页）
-  if (!homeCastDate && rt && rt.key !== rtKey(new Date()) && (location.hash === '#/home' || !location.hash)) {
+  if (!homeCastDate && ws.phase === 'pick' && rt && rt.key !== rtKey(new Date()) && (location.hash === '#/home' || !location.hash)) {
     const keep = snapshotHome();
     rt = null; renderHome();
     restoreHome(keep);
@@ -3759,6 +4244,7 @@ let clockTimer = setInterval(() => {
 
 /* ---------------- 快捷键 & 全局 ---------------- */
 document.addEventListener('keydown', e => {
+  if (window.XJSimsHost && XJSimsHost.isFullscreenOpen()) return; // 全屏弹层自己接管 Esc / Tab
   if (_lrDemo) {
     if (e.key === 'Escape') { e.preventDefault(); closeLiuRenDemo(); return; }
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -3796,8 +4282,15 @@ document.addEventListener('keydown', e => {
   t.click();
 });
 function goAsk() {
-  if (location.hash !== '#/home' && location.hash !== '') location.hash = '#/home';
-  setTimeout(() => { const i = $('#askInput'); if (i) i.focus(); }, 60);
+  ws.phase = 'pick';
+  ws.selected = [];
+  if (location.hash !== '#/home' && location.hash !== '') {
+    location.hash = '#/home';
+    setTimeout(() => { const i = $('#askInput'); if (i) i.focus(); }, 80);
+  } else {
+    renderHome();
+    setTimeout(() => { const i = $('#askInput'); if (i) i.focus(); }, 20);
+  }
 }
 
 $('#newAsk').onclick = () => { goAsk(); closeRailOnNarrow(); };
@@ -3810,12 +4303,14 @@ document.addEventListener('click', e => {
     jelly.classList.add('jelly-pop');
     setTimeout(() => jelly.classList.remove('jelly-pop'), 560);
   }
-  const b = e.target.closest('[data-replay]');
-  if (b) replayLiuYao(b);
 });
 $('#nav').addEventListener('click', e => {
   const b = e.target.closest('.nav-item');
-  if (b) { location.hash = '#/' + b.dataset.route; closeRailOnNarrow(); }
+  if (b) {
+    if (b.dataset.route === 'home' && (location.hash === '#/home' || location.hash === '')) route();
+    else location.hash = '#/' + b.dataset.route;
+    closeRailOnNarrow();
+  }
 });
 $('#themeBtn').onclick = () => {
   settings.theme = settings.theme === 'dark' ? 'light' : 'dark';
@@ -3848,7 +4343,7 @@ window.addEventListener('resize', () => {
 });
 window.addEventListener('hashchange', route);
 // 刷新/关页前把判断草稿落盘（blur 不一定来得及触发）
-window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); closeLiuRenDemo(); });
+window.addEventListener('pagehide', () => { if (_flushPlan) _flushPlan(); closeLiuRenDemo(); if (window.XJSimsHost) XJSimsHost.disposeAll(); });
 
 /* ---------------- 玄学背景交互：铜钱倾摆 / 景深视差 ---------------- */
 function ambientFX() {

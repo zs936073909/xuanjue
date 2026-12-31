@@ -19,7 +19,10 @@ import {
 } from '../lib/adminauth.js';
 import { signAccessToken, signRefreshToken, hashToken } from '../lib/auth.js';
 import { keyHint, encryptKey, decryptKeyRow, aiKeyMasterReady } from '../lib/aikey.js';
-import { buildCandidates, maxAttempts, markKeyResult, logRouting, classifyUpstream } from '../lib/airouter.js';
+import { buildCandidates, maxAttempts, markKeyResult, logRouting } from '../lib/airouter.js';
+import { runUpstreamAttempt } from '../lib/upstream.js';
+import { getEnv } from '../lib/env.js';
+import { parseSiteKey, allSiteCredentials } from '../lib/sitekey.js';
 import {
   assertProvider,
   assertProtocol,
@@ -580,78 +583,57 @@ export async function registerAdmin(app) {
     const messages = [{ role: 'user', content: prompt }];
 
     const candidates = await buildCandidates(tier);
-    if (!candidates.length) return reply.code(409).send({ error: 'pool_empty' });
+    const siteCreds = allSiteCredentials(parseSiteKey(getEnv().AI_SITE_KEY));
+    if (!candidates.length && !siteCreds.length) return reply.code(409).send({ error: 'pool_empty' });
+    const ladder = candidates.concat(siteCreds.map(s => ({ ...s, providerSlug: 'site' }))).slice(0, Math.max(maxAttempts(), siteCreds.length));
 
     const tried = [];
-    for (let i = 0; i < candidates.length && i < maxAttempts(); i++) {
-      const c = candidates[i];
+    for (const c of ladder) {
       const started = Date.now();
-      try {
-        const res = await callUpstream(c, messages);
+      const out = await runUpstreamAttempt(c, messages, 0.4, 64, 25_000);
+      if (out.kind === 'ok') {
         tried.push({
           provider: c.providerSlug,
           model: c.model,
           key_hint: keyHint(c.apiKey),
-          status: res.ok ? 'ok' : 'http_' + res.status,
-          error: res.error || undefined,
+          status: 'ok',
           latency_ms: Date.now() - started
         });
-        if (res.ok && res.content) {
-          await markKeyResult(c.keyId, true);
-          await logRouting({
-            userId: null,
-            tier,
-            scene: 'admin_test',
-            providerSlug: c.providerSlug,
-            model: c.model,
-            keyId: c.keyId,
-            status: 'ok',
-            latencyMs: Date.now() - started,
-            charsIn: prompt.length,
-            charsOut: res.content.length
-          });
-          await adminAudit(req.adminId, 'admin_ai_test', req);
-          return reply.send({ ok: true, tier, provider: c.providerSlug, model: c.model, sample: res.content, tried });
-        }
-        // 熔断记账看错误归类：401/403 是 Key 本身坏了；404（模型名/路径错）、429（限流）
-        // 不算 Key 的锅 —— 否则在后台试跑一次就把好 Key 打成 suspect，反而永远调不通。
-        const cls = classifyUpstream(res.status);
-        if (cls.keyBad) await markKeyResult(c.keyId, false);
+        if (c.keyId) await markKeyResult(c.keyId, true);
         await logRouting({
-          userId: null,
-          tier,
-          scene: 'admin_test',
-          providerSlug: c.providerSlug,
-          model: c.model,
-          keyId: c.keyId,
-          status: res.ok ? 'upstream_empty' : cls.status,
-          latencyMs: Date.now() - started,
-          charsIn: prompt.length
+          userId: null, tier, scene: 'admin_test',
+          providerSlug: c.providerSlug, model: c.model, keyId: c.keyId,
+          status: 'ok', latencyMs: Date.now() - started,
+          charsIn: prompt.length, charsOut: out.content.length
         });
-      } catch (e) {
-        tried.push({
-          provider: c.providerSlug,
-          model: c.model,
-          key_hint: keyHint(c.apiKey),
-          status: e.name === 'AbortError' ? 'timeout' : 'unreachable',
-          error: (e && e.message ? String(e.message).slice(0, 200) : '') || undefined,
-          latency_ms: Date.now() - started
-        });
-        await markKeyResult(c.keyId, false);
-        await logRouting({
-          userId: null,
-          tier,
-          scene: 'admin_test',
-          providerSlug: c.providerSlug,
-          model: c.model,
-          keyId: c.keyId,
-          status: 'unreachable',
-          latencyMs: Date.now() - started,
-          charsIn: prompt.length
-        });
+        await adminAudit(req.adminId, 'admin_ai_test', req);
+        return reply.send({ ok: true, tier, provider: c.providerSlug, model: c.model, sample: out.content, tried });
       }
+      const isSkip = out.kind === 'skip';
+      const reason = isSkip ? 'skip' : (out.failure?.kind || 'unknown');
+      const rawMsg = isSkip ? out.skip : (out.failure?.providerMessage || '');
+      const code = out.failure?.providerCode || '';
+      tried.push({
+        provider: c.providerSlug,
+        model: c.model,
+        key_hint: keyHint(c.apiKey),
+        status: isSkip ? 'skip' : (out.httpStatus ? ('http_' + out.httpStatus) : out.error),
+        reason,
+        provider_code: code || undefined,
+        error: redactUpstreamError(rawMsg, c.apiKey) || undefined,
+        latency_ms: Date.now() - started
+      });
+      // 超时/网络/404/429/欠费都不记 Key 失败（以前后台试跑一次超时也 markKeyResult(false)，把好 Key 打成 suspect）
+      if (!isSkip && out.keyBad && c.keyId) await markKeyResult(c.keyId, false);
+      await logRouting({
+        userId: null, tier, scene: 'admin_test',
+        providerSlug: c.providerSlug, model: c.model, keyId: c.keyId,
+        status: isSkip ? out.skip : out.log,
+        latencyMs: Date.now() - started,
+        charsIn: prompt.length
+      });
     }
-    // 全部候选失败：逐条带上脱敏报错，让站长能直接看见「为什么挂」
+    // 全部候选失败：逐条带上脱敏报错（含业务码 kind/provider_code），让站长一眼看出是欠费、Key 错还是模型名过期
     return reply.code(502).send({ ok: false, tried, error: 'all_candidates_failed' });
   });
 
@@ -759,44 +741,6 @@ function clampOrNull(v, min, max) {
   const n = Number(v);
   if (!Number.isFinite(n)) return null;
   return Math.min(max, Math.max(min, Math.floor(n)));
-}
-
-/** 打一发上游试跑请求（与 routes/ai.js 的构造逻辑同构，仅用于后台自检） */
-async function callUpstream(cred, messages) {
-  const base = String(cred.baseUrl || '').replace(/\/+$/, '');
-  const isAnthropic = cred.protocol === 'anthropic';
-  const url = base + (isAnthropic ? '/messages' : '/chat/completions');
-  const headers = isAnthropic
-    ? {
-        'content-type': 'application/json',
-        'anthropic-version': '2023-06-01',
-        'x-api-key': cred.apiKey
-      }
-    : { 'content-type': 'application/json', authorization: 'Bearer ' + cred.apiKey };
-  const body = isAnthropic
-    ? JSON.stringify({ model: cred.model, messages, max_tokens: 32, stream: false })
-    : JSON.stringify({ model: cred.model, messages, max_tokens: 32, stream: false });
-
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 30_000);
-  try {
-    const res = await fetch(url, { method: 'POST', headers, body, signal: ac.signal });
-    const text = await res.text();
-    // 上游报错原文（如「Incorrect API key provided」）是排查唯一线索 ——
-    // 但必须先脱敏再回显：去掉任何疑似 Key 的长串，避免后台把 Key 明文回吐到浏览器。
-    const err = res.ok ? '' : redactUpstreamError(text, cred.apiKey);
-    if (!res.ok) return { ok: false, status: res.status, content: '', error: err };
-    let data;
-    try { data = JSON.parse(text); } catch { return { ok: false, status: 200, content: '', error: '上游返回不是 JSON' }; }
-    const content = isAnthropic
-      ? (data.content?.[0]?.text || '')
-      : (data.choices?.[0]?.message?.content || '');
-    return { ok: true, status: 200, content, error: '' };
-  } catch (e) {
-    return { ok: false, status: 0, content: '', error: e.name === 'AbortError' ? '上游超时(30s)' : '网络不可达' };
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 /** 上游报错脱敏：抹掉 Key 原文与任何长 base64/UUID 串，只留人能看懂的原因 */

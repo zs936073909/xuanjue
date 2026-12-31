@@ -23,17 +23,18 @@ import { requireAuth } from '../lib/auth.js';
 import { q } from '../lib/db.js';
 import { getEnv } from '../lib/env.js';
 import { encryptKey, decryptKey, keyHint } from '../lib/aikey.js';
-import { parseSiteKey, resolveCredential, redactSpec } from '../lib/sitekey.js';
+import { parseSiteKey, allSiteCredentials, redactSpec } from '../lib/sitekey.js';
 import { ratePerMinute, globalDailyUsed, noteGlobalDailyUse, refundGlobalDailyUse } from '../lib/ailimit.js';
 import { sleep, backoffDelay } from '../lib/resilience.js';
 import {
   estimateTier,
   buildCandidates,
-  maxAttempts,
   markKeyResult,
-  logRouting,
-  classifyUpstream
+  logRouting
 } from '../lib/airouter.js';
+import { retryWaitJitter } from '../lib/aierror.js';
+import { sharedModelCooldown, accountKeyOf } from '../lib/aicooldown.js';
+import { runUpstreamAttempt } from '../lib/upstream.js';
 import {
   assertProvider,
   assertProtocol,
@@ -59,36 +60,16 @@ const AI_DAILY_LIMIT_DEFAULT = env.AI_DAILY_LIMIT;
 const AI_RATE_PER_MIN_DEFAULT = env.AI_RATE_PER_MINUTE;
 
 // 单次出站超时（覆盖到读完响应体，不只是拿到响应头）与整次请求总预算。
-// 总预算必须小于反向代理/客户端超时，否则用户会看到「转圈很久然后直接失败」；
-// 预算内优先跨厂商切换，只有一个候选时才对网络类故障做一次退避重试。
-const UPSTREAM_TIMEOUT_MS = Number(process.env.AI_UPSTREAM_TIMEOUT_MS) || 60_000;
-const UPSTREAM_TIMEOUT_VIDEO_MS = Number(process.env.AI_UPSTREAM_TIMEOUT_VIDEO_MS) || 180_000;
-const TOTAL_BUDGET_MS = Number(process.env.AI_TOTAL_BUDGET_MS) || 70_000;
+// 旧默认「单次 60s + 总预算 70s」意味着第 1 个卡死的候选就把预算吃光，后面健康模型从没机会上场。
+// 现在单次默认 25s（足够正常大模型出首包并读完短答），总预算 85s，预算内跨厂商顺移 + 有限原地修复。
+const UPSTREAM_TIMEOUT_MS = Number(process.env.AI_UPSTREAM_TIMEOUT_MS) || 25_000;
+const UPSTREAM_TIMEOUT_VIDEO_MS = Number(process.env.AI_UPSTREAM_TIMEOUT_VIDEO_MS) || 120_000;
+const TOTAL_BUDGET_MS = Number(process.env.AI_TOTAL_BUDGET_MS) || 85_000;
 const TOTAL_BUDGET_VIDEO_MS = Number(process.env.AI_TOTAL_BUDGET_VIDEO_MS) || 220_000;
-// 出站响应体上限，防上游返回异常大的内容把服务端内存吃满
-const UPSTREAM_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_UPSTREAM_CALLS = Number(process.env.AI_MAX_UPSTREAM_CALLS) || 32;
 
-// 模型级短期冷却：某模型返回 404（模型名/路径过期）后 5 分钟内排到候选末尾，
-// 避免每次提问都先撞一遍已经失效的模型；过期后自动恢复探测。
-const MODEL_COOLDOWN_MS = Number(process.env.AI_MODEL_COOLDOWN_MS) || 5 * 60 * 1000;
-const _modelCooldown = new Map();
-function modelKey(c) { return String(c.baseUrl || '') + '|' + String(c.model || ''); }
-function isModelCooling(c) {
-  const until = _modelCooldown.get(modelKey(c));
-  if (!until) return false;
-  if (until <= Date.now()) { _modelCooldown.delete(modelKey(c)); return false; }
-  return true;
-}
-function coolModel(c) {
-  if (_modelCooldown.size > 500) {
-    const now = Date.now();
-    for (const [k, v] of _modelCooldown) if (v <= now) _modelCooldown.delete(k);
-  }
-  _modelCooldown.set(modelKey(c), Date.now() + MODEL_COOLDOWN_MS);
-}
-
-/** 测试辅助：清空进程内模型冷却状态 */
-export function _resetAiRuntimeState() { _modelCooldown.clear(); }
+/** 测试辅助：清空进程内模型/厂商/账户冷却状态 */
+export function _resetAiRuntimeState() { sharedModelCooldown.clear(); }
 
 // 服务端强制的系统提示：永远排在最前面，客户端的 system 只能追加在它后面。
 // 为什么必须由服务端兜底：这条链路花的是站长的钱、对外代表站点立场，而客户端传来的
@@ -157,14 +138,28 @@ export async function registerAI(app) {
   // 读取配置：只回元信息与限额，绝不含 Key 明文/密文
   // source 说明调用 /chat 时实际会走哪把 Key：site（站长内置）/ user（自己填的）
   app.get('/config', async (req, reply) => {
-    const r = await q(
-      `select provider, protocol, base_url, model, updated_at
-       from ai_proxy_config where user_id=$1`,
-      [req.userId]
-    );
+    const [r, poolR] = await Promise.all([
+      q(
+        `select provider, protocol, base_url, model, updated_at
+         from ai_proxy_config where user_id=$1`,
+        [req.userId]
+      ),
+      q(
+        `select 1 from ai_models m
+         join ai_providers p on p.id = m.provider_id
+         where m.enabled and p.enabled
+           and exists (select 1 from ai_keys k where k.provider_id=p.id and k.status in ('active','suspect'))
+         limit 1`
+      ).catch(() => ({ rowCount: 0 }))
+    ]);
     const source = SITE_KEY.configured ? 'site' : (r.rowCount ? 'user' : 'none');
+    const poolAvailable = poolR.rowCount > 0;
     const base = {
+      // configured 保留旧语义（站长 Key 或本人自存 Key），避免泄露「别人配了什么」；
+      // 前端判断「云端能不能直接聊」请看 usable（模型池可用也算可用）。
       configured: source !== 'none',
+      usable: source !== 'none' || poolAvailable,
+      pool_available: poolAvailable,
       source,
       site_key_available: SITE_KEY.configured,
       // 站长内置 Key 的可见形态：协议 + 地址 + 模型（绝不含 Key）
@@ -262,7 +257,8 @@ export async function registerAI(app) {
     // 池子为空时回落到 env 站长 Key / 用户自存 Key（老路径，行为不变）。
     // 必须在扣每日额度之前确定「有得可试」——没配置就 409，不该吃掉用户配额。
     const pool = await buildCandidates(tier, { video: wantVideo });
-    const fallback = await resolveFallbackCredential(req.userId);
+    const siteCreds = allSiteCredentials(SITE_KEY);
+    const userCred = await resolveUserCredential(req.userId);
     const attempts = [];
     for (const c of pool) {
       attempts.push({
@@ -275,8 +271,13 @@ export async function registerAI(app) {
         providerSlug: c.providerSlug
       });
     }
-    // 兜底凭证也要看能力：视频请求不能落到纯文本模型上（那只会得到一句「不支持」）
-    if (fallback && (!wantVideo || supportsVideo(fallback.model))) attempts.push(fallback);
+    // 站长 env 配置的全部 `|` Key 都进入兜底序列（不再只轮询 1 把导致备用 Key 永远轮不到）；
+    // 多把站长 Key 起点轮转分摊压力；最后再接用户自存 Key 兜底。
+    for (const s of rotateList(siteCreds)) {
+      if (wantVideo && !supportsVideo(s.model)) continue;
+      attempts.push(s);
+    }
+    if (userCred && (!wantVideo || supportsVideo(userCred.model))) attempts.push(userCred);
     if (!attempts.length) {
       if (wantVideo) return reply.code(409).send({ error: 'ai_no_video_model' });
       return reply.code(409).send({ error: 'ai_not_configured' });
@@ -299,95 +300,174 @@ export async function registerAI(app) {
     const charsIn = clientMessages.reduce((n, m) => n + contentText(m.content).length, 0);
     let lastError = null;
 
-    // 健康的候选排前面，冷却中的模型放最后（全部冷却时仍会尝试，避免永久卡死）
-    const ordered = attempts.filter(a => !isModelCooling(a)).concat(attempts.filter(a => isModelCooling(a)));
+    // 健康候选保持原优先级在前，冷却候选垫底（全部冷却时也照样会尝试）
+    const ordered = sharedModelCooldown.order(attempts);
     const deadline = Date.now() + (wantVideo ? TOTAL_BUDGET_VIDEO_MS : TOTAL_BUDGET_MS);
     const perAttemptBase = wantVideo ? UPSTREAM_TIMEOUT_VIDEO_MS : UPSTREAM_TIMEOUT_MS;
-    // 只有一个候选时才在同一模型上重试一次（网络抖动/5xx）；多候选时优先换厂商，更快也省额度
-    const maxTriesPerCandidate = ordered.length === 1 ? 2 : 1;
-    let fatal = false;
+    const skipAccounts = new Set(); // 欠费 / 鉴权失败的账户：本次请求内直接跳过该 Key 名下的其它模型
+    const pairTries = new Map();    // accountKey|model -> 已发起的 HTTP 次数
+    const pairState = new Map();    // 每个候选的参数修复与重试进度
+    let totalCalls = 0;
+    let stopLoop = false;
 
-    for (let i = 0; i < ordered.length && i < maxAttempts() && !fatal; i++) {
-      const cred = ordered[i];
-      for (let tryIdx = 0; tryIdx < maxTriesPerCandidate; tryIdx++) {
-        const remaining = deadline - Date.now();
-        if (remaining < 1200) { fatal = true; break; }
-        const started = Date.now();
-        const timeoutMs = Math.min(perAttemptBase, remaining);
-        const out = await runUpstreamAttempt(cred, messages, temperature, maxTokens, timeoutMs);
+    const pairKeyOf = (c) => accountKeyOf(c) + '|' + c.model;
+    const getState = (pk) => {
+      let s = pairState.get(pk);
+      if (!s) {
+        s = {
+          maxTokens, useStream: false, maxCompletionTokens: false,
+          dropTemperature: false, mergeSystem: false, paramFixed: null,
+          streamTried: 0, emptyTried: 0, reasoningTried: 0, netTried: 0, rateTried: 0, httpCalls: 0
+        };
+        pairState.set(pk, s);
+      }
+      return s;
+    };
+    // 除当前候选外，是否还有从未打过且账户未被跳过的候选
+    const hasOtherUntried = (self) => ordered.some(other =>
+      other !== self &&
+      !skipAccounts.has(accountKeyOf(other)) &&
+      (pairTries.get(pairKeyOf(other)) || 0) === 0
+    );
 
-        if (out.kind === 'skip') {
-          // 这家接不住这次的消息（如 Anthropic 协议不支持视频）→ 顺移到下一个候选
-          lastError = { status: 502, error: out.skip };
+    // 最多两轮：第一轮优先覆盖所有未试过的候选，第二轮只对瞬时故障补试一次（受总预算与总次数硬夹）
+    const maxPasses = ordered.length > 1 ? 2 : 1;
+    for (let pass = 0; pass < maxPasses && !stopLoop; pass++) {
+      for (const cred of ordered) {
+        if (stopLoop || totalCalls >= MAX_UPSTREAM_CALLS) break;
+        const ak = accountKeyOf(cred);
+        const pk = pairKeyOf(cred);
+        // 欠费/无效 Key 在同一请求内不会因为换了个模型就突然有钱 —— 直接跳过它名下的其它模型
+        if (skipAccounts.has(ak)) continue;
+        if (pass > 0 && ((pairTries.get(pk) || 0) >= 2 || deadline - Date.now() < 10_000)) continue;
+
+        const st = getState(pk);
+        // 同一候选内部循环：仅用于「原地修复参数 / 流式降级 / 推理预算放大 / 空回复重试 / 最后候选网络重试」
+        while (st.httpCalls < 4 && totalCalls < MAX_UPSTREAM_CALLS) {
+          const remaining = deadline - Date.now();
+          if (remaining < 1200) { stopLoop = true; break; }
+          const started = Date.now();
+          const timeoutMs = Math.min(perAttemptBase, remaining);
+          st.httpCalls++;
+          pairTries.set(pk, (pairTries.get(pk) || 0) + 1);
+          totalCalls++;
+
+          const out = await runUpstreamAttempt(cred, messages, temperature, st.maxTokens, timeoutMs, {
+            extra: {
+              stream: st.useStream,
+              maxCompletionTokens: st.maxCompletionTokens,
+              dropTemperature: st.dropTemperature,
+              mergeSystem: st.mergeSystem
+            }
+          });
+
+          if (out.kind === 'abort') { stopLoop = true; break; }
+
+          if (out.kind === 'skip') {
+            lastError = { status: 502, error: out.skip };
+            await logRouting({
+              userId: req.userId, tier, scene: sceneName,
+              providerSlug: cred.providerSlug, model: cred.model, keyId: cred.keyId,
+              status: out.skip, latencyMs: Date.now() - started, charsIn
+            });
+            break;
+          }
+
+          if (out.kind === 'ok') {
+            if (cred.keyId) await markKeyResult(cred.keyId, true);
+            sharedModelCooldown.noteSuccess(cred, Date.now() - started);
+            await logRouting({
+              userId: req.userId, tier, scene: sceneName,
+              providerSlug: cred.providerSlug, model: cred.model, keyId: cred.keyId,
+              status: 'ok', latencyMs: Date.now() - started, charsIn, charsOut: out.content.length
+            });
+            await audit(req.userId, 'ai_chat', req);
+            return reply.send({
+              content: out.content,
+              used,
+              remaining: Math.max(0, limits.daily - used),
+              source: cred.source,
+              tier,
+              scene: sceneName,
+              model: cred.model,
+              provider: cred.providerSlug || null
+            });
+          }
+
+          const f = out.failure || {};
+          // 日志只记状态码、HTTP 状态与业务码编号（绝不打响应原文与 Key）
+          if (out.httpStatus || f.kind === 'timeout' || f.kind === 'network') {
+            req.log.warn({
+              status: out.httpStatus || 0,
+              kind: f.kind || 'unknown',
+              code: f.providerCode || undefined,
+              protocol: cred.protocol
+            }, 'ai upstream error');
+          }
+          // 只有真正的 Key 问题（401/403）与持续 5xx 才记 Key 失败；超时、断网、404、429、欠费都不冤枉 Key
+          if (cred.keyId && out.keyBad) await markKeyResult(cred.keyId, false);
+          sharedModelCooldown.noteFailure(cred, f);
+          lastError = { status: out.status, error: out.error };
           await logRouting({
-            userId: req.userId,
-            tier,
-            scene: sceneName,
-            providerSlug: cred.providerSlug,
-            model: cred.model,
-            keyId: cred.keyId,
-            status: out.skip,
-            latencyMs: Date.now() - started,
-            charsIn
+            userId: req.userId, tier, scene: sceneName,
+            providerSlug: cred.providerSlug, model: cred.model, keyId: cred.keyId,
+            status: out.log, latencyMs: Date.now() - started, charsIn
           });
-          break;
-        }
 
-        if (out.kind === 'ok') {
-          if (cred.keyId) await markKeyResult(cred.keyId, true);
-          _modelCooldown.delete(modelKey(cred));
-          await logRouting({
-            userId: req.userId,
-            tier,
-            scene: sceneName,
-            providerSlug: cred.providerSlug,
-            model: cred.model,
-            keyId: cred.keyId,
-            status: 'ok',
-            latencyMs: Date.now() - started,
-            charsIn,
-            charsOut: out.content.length
-          });
-          await audit(req.userId, 'ai_chat', req);
-          return reply.send({
-            content: out.content,
-            used,
-            remaining: Math.max(0, limits.daily - used),
-            source: cred.source,
-            tier,
-            scene: sceneName,
-            model: cred.model,
-            provider: cred.providerSlug || null
-          });
-        }
+          if (f.skipAccount || f.kind === 'quota' || f.kind === 'auth') skipAccounts.add(ak);
 
-        // 失败路径：只在服务端日志留状态码与协议，不留上游响应体
-        if (out.httpStatus) {
-          req.log.warn({ status: out.httpStatus, protocol: cred.protocol }, 'ai upstream error');
-        }
-        // 熔断记账看错误归类：401/403 是 Key 本身坏了；404 是模型名/路径错、429 是限流，
-        // 都不算 Key 的锅 —— 否则改一次模型名就把好 Key 打成 suspect，永远调不通。
-        if (cred.keyId && out.keyBad) await markKeyResult(cred.keyId, false);
-        if (out.modelBad) coolModel(cred);
-        lastError = { status: out.status, error: out.error };
-        await logRouting({
-          userId: req.userId,
-          tier,
-          scene: sceneName,
-          providerSlug: cred.providerSlug,
-          model: cred.model,
-          keyId: cred.keyId,
-          status: out.log,
-          latencyMs: Date.now() - started,
-          charsIn
-        });
+          // 1) 推理模型 max_tokens 被思维链吃光：放大预算原地重试一次（绝不拿思维链冒充正文）
+          if (f.kind === 'reasoning_budget' && st.reasoningTried < 1) {
+            st.reasoningTried++;
+            st.maxTokens = Math.min(env.AI_MAX_TOKENS_CAP, Math.max(st.maxTokens + 2048, Math.ceil(st.maxTokens * 2.5)));
+            continue;
+          }
 
-        if (out.retrySame && tryIdx + 1 < maxTriesPerCandidate && deadline - Date.now() > 1500) {
-          try { await sleep(backoffDelay(tryIdx, 200, 800), null); } catch { /* 忽略 */ }
-          continue;
+          // 2) 参数/协议不兼容自动修复（max_completion_tokens、减 max_tokens、去 temperature、流式、合并 system）
+          let fixed = false;
+          if (f.paramFix && st.paramFixed !== f.paramFix) {
+            st.paramFixed = f.paramFix;
+            if (f.paramFix === 'max_completion_tokens') st.maxCompletionTokens = true;
+            else if (f.paramFix === 'reduce_max_tokens') st.maxTokens = Math.max(256, Math.floor(st.maxTokens / 2));
+            else if (f.paramFix === 'drop_temperature') st.dropTemperature = true;
+            else if (f.paramFix === 'merge_system') st.mergeSystem = true;
+            fixed = true;
+          }
+          if (!fixed && f.preferStream && !st.useStream && st.streamTried < 1) {
+            st.streamTried++;
+            st.useStream = true;
+            fixed = true;
+          }
+          if (fixed && deadline - Date.now() > 1500) continue;
+
+          // 3) 空回复原地重试 1 次（ZCode EMPTY_COMPLETION_MAX_RETRIES = 1），再换候选
+          if (f.kind === 'empty' && st.emptyTried < 1 && deadline - Date.now() > 3000) {
+            st.emptyTried++;
+            try { await sleep(retryWaitJitter(250), null); } catch { /* 忽略 */ }
+            continue;
+          }
+
+          // 4) 限流：只有没有其它未试候选、且 Retry-After 很短时才原地等（带正向抖动），否则立即换厂商
+          if (f.kind === 'rate_limit') {
+            const ra = f.retryAfterMs || 0;
+            if (ra > 0 && ra <= 2000 && st.rateTried < 1 && !hasOtherUntried(cred) && deadline - Date.now() > ra + 2000) {
+              st.rateTried++;
+              try { await sleep(retryWaitJitter(ra), null); } catch { /* 忽略 */ }
+              continue;
+            }
+            break;
+          }
+
+          // 5) 超时 / 网络 / 5xx：还有别的健康候选没试就立即换候选；只剩它一个候选时才退避重试 1 次
+          if (f.kind === 'timeout' || f.kind === 'network' || f.kind === 'server') {
+            if (!hasOtherUntried(cred) && st.netTried < 1 && deadline - Date.now() > 2500) {
+              st.netTried++;
+              try { await sleep(backoffDelay(st.netTried - 1, 200, 800), null); } catch { /* 忽略 */ }
+              continue;
+            }
+          }
+          break; // 换下一个候选（任何上游错误都不再 fatal 杀掉整个候选池）
         }
-        if (!out.retry) fatal = true; // 请求本身不合法，换谁都一样
-        break;
       }
     }
 
@@ -435,11 +515,16 @@ async function refundUsage(userId) {
   refundGlobalDailyUse();
 }
 
-/** 模型池为空时的兜底凭证：env 站长 Key 优先，其次用户自存 Key */
-async function resolveFallbackCredential(userId) {
-  const site = resolveCredential(SITE_KEY, null, null);
-  if (site) return { ...site, keyId: null, providerSlug: null };
+let siteRotateCursor = 0;
+function rotateList(list) {
+  if (!list || list.length <= 1) return list || [];
+  const start = siteRotateCursor % list.length;
+  siteRotateCursor = (siteRotateCursor + 1) % list.length;
+  return list.slice(start).concat(list.slice(0, start));
+}
 
+/** 用户自存兜底凭证（解密失败或读取异常返回 null，不影响池子其它候选） */
+async function resolveUserCredential(userId) {
   try {
     const cfgR = await q(
       `select protocol, base_url, model, key_cipher, key_nonce, key_tag
@@ -449,7 +534,6 @@ async function resolveFallbackCredential(userId) {
     if (!cfgR.rowCount) return null;
     const row = cfgR.rows[0];
     const apiKey = decryptKey(row.key_cipher, row.key_nonce, row.key_tag);
-    // 解不开说明主密钥被换过或行被外部改动，该配置视为不可用
     if (!apiKey) return null;
     return {
       source: 'user',
@@ -461,216 +545,8 @@ async function resolveFallbackCredential(userId) {
       providerSlug: null
     };
   } catch (err) {
-    // 读取用户自带配置失败时按「未配置」处理，让上层走模型池或明确报错，而不是 500
     return null;
   }
-}
-
-/**
- * 执行一次上游尝试（含读完响应体），统一返回可判定的结果对象。
- * 超时计时器覆盖 fetch + 读 body 全程：旧实现拿到响应头就 clearTimeout，
- * 上游「回了头但卡在正文」时会无限挂起，正是之前体感不稳定的来源之一。
- */
-async function runUpstreamAttempt(cred, messages, temperature, maxTokens, timeoutMs) {
-  const up = buildUpstream(cred, messages, temperature, maxTokens);
-  if (up.skip) return { kind: 'skip', skip: up.skip };
-
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    let res;
-    try {
-      res = await fetch(up.url, { method: 'POST', headers: up.headers, body: up.body, signal: ac.signal });
-    } catch (e) {
-      if (ac.signal.aborted || (e && e.name === 'AbortError')) {
-        return { kind: 'fail', status: 504, error: 'upstream_timeout', log: 'timeout', retry: true, retrySame: true, keyBad: true };
-      }
-      return { kind: 'fail', status: 502, error: 'upstream_unreachable', log: 'unreachable', retry: true, retrySame: true, keyBad: true };
-    }
-
-    if (!res.ok) {
-      // 错误响应体不读也要显式取消：否则这条上游连接会挂到 GC，池子很快被占满
-      try { await res.body?.cancel(); } catch { /* 已关闭 */ }
-      const cls = classifyUpstream(res.status);
-      const code = mapUpstreamError(res.status);
-      return {
-        kind: 'fail',
-        status: code.status,
-        error: code.error,
-        log: cls.status,
-        httpStatus: res.status,
-        retry: cls.retry,
-        retrySame: res.status === 429 || res.status >= 500,
-        keyBad: cls.keyBad,
-        modelBad: res.status === 404 || res.status === 402
-      };
-    }
-
-    let text;
-    try {
-      text = await readUpstreamText(res);
-    } catch (e) {
-      if (ac.signal.aborted) {
-        return { kind: 'fail', status: 504, error: 'upstream_timeout', log: 'timeout', retry: true, retrySame: true, keyBad: true };
-      }
-      return { kind: 'fail', status: 502, error: 'upstream_too_large', log: 'too_large', retry: true, retrySame: false, keyBad: false };
-    }
-
-    let content;
-    try {
-      content = extractContent(JSON.parse(text), cred.protocol);
-    } catch (e) {
-      return { kind: 'fail', status: 502, error: 'upstream_bad_shape', log: 'bad_shape', retry: true, retrySame: true, keyBad: false };
-    }
-    if (!content) {
-      return { kind: 'fail', status: 502, error: 'upstream_empty', log: 'empty', retry: true, retrySame: true, keyBad: false };
-    }
-    return { kind: 'ok', content };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-// ---------- 上游请求构造 ----------
-
-// cred: {protocol, baseUrl, model, apiKey} —— 已按「站长内置优先」解析好
-// 返回 {url, headers, body}；若该协议接不住这次的消息（如 Anthropic 不吃视频），
-// 返回 {skip:'原因码'}，由调用方顺移到下一个候选，而不是直接失败。
-function buildUpstream(cred, messages, temperature, maxTokens) {
-  let url;
-  let headers;
-  let body;
-  const base = String(cred.baseUrl || '').trim().replace(/\/+$/, '');
-
-  if (cred.protocol === 'anthropic') {
-    url = base + '/messages';
-    headers = {
-      'content-type': 'application/json',
-      'anthropic-version': '2023-06-01',
-      'x-api-key': cred.apiKey
-    };
-    // Anthropic 只收一个 system 字段：把所有 system 消息合并（服务端那条永远在最前）
-    const sysText = messages
-      .filter(m => m.role === 'system')
-      .map(m => contentText(m.content))
-      .filter(Boolean)
-      .join('\n\n');
-    const conv = toAnthropicMessages(messages.filter(m => m.role !== 'system'));
-    if (conv.error) return { skip: conv.error };
-    body = JSON.stringify({
-      model: cred.model,
-      system: sysText,
-      messages: conv.messages,
-      max_tokens: maxTokens,
-      temperature,
-      stream: false
-    });
-  } else {
-    url = base + '/chat/completions';
-    headers = {
-      'content-type': 'application/json',
-      authorization: 'Bearer ' + cred.apiKey
-    };
-    body = JSON.stringify({
-      model: cred.model,
-      messages,
-      temperature,
-      max_tokens: maxTokens,
-      stream: false
-    });
-  }
-  return { url, headers, body };
-}
-
-/**
- * OpenAI 多模态 content → Anthropic content block。
- * Anthropic 的块结构与 OpenAI 不同（image 用 source，不是 image_url），且不支持视频。
- * 转换不了就返回 {error:'anthropic_no_video'}，让路由换下一个候选。
- */
-function toAnthropicMessages(list) {
-  const out = [];
-  for (const m of list) {
-    if (typeof m.content === 'string') {
-      out.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
-      continue;
-    }
-    const blocks = [];
-    for (const p of m.content) {
-      if (p.type === 'text') {
-        blocks.push({ type: 'text', text: p.text });
-        continue;
-      }
-      if (p.type === 'video_url') return { error: 'anthropic_no_video' };
-      // image_url → Anthropic image block
-      const url = p.image_url && p.image_url.url;
-      if (typeof url !== 'string' || !url) continue;
-      const dm = /^data:(image\/[a-z0-9.+-]+);base64,(.*)$/i.exec(url);
-      if (dm) {
-        blocks.push({ type: 'image', source: { type: 'base64', media_type: dm[1], data: dm[2] } });
-      } else {
-        blocks.push({ type: 'image', source: { type: 'url', url } });
-      }
-    }
-    if (!blocks.length) continue;
-    out.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: blocks });
-  }
-  return { messages: out };
-}
-
-/** 带体积上限地读上游响应体：超限即中止读取，防异常大的响应把服务端内存吃满 */
-async function readUpstreamText(res) {
-  const declared = Number(res.headers?.get?.('content-length') || 0);
-  if (declared > UPSTREAM_MAX_BYTES) throw new Error('upstream_too_large');
-  let buf = '';
-  const reader = res.body?.getReader?.();
-  if (!reader) {
-    const t = await res.text();
-    if (Buffer.byteLength(t) > UPSTREAM_MAX_BYTES) throw new Error('upstream_too_large');
-    return t;
-  }
-  const dec = new TextDecoder();
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > UPSTREAM_MAX_BYTES) throw new Error('upstream_too_large');
-      buf += dec.decode(value, { stream: true });
-    }
-  } catch (e) {
-    // 超限/读取失败时必须显式取消流，否则 undici 会继续把上游响应体读完，
-    // 连接与内存都被白占（错误路径上尤其明显：一次 5MB 的错误页会滞留到 GC）。
-    try { await reader.cancel(); } catch { /* 已关闭 */ }
-    throw e;
-  }
-  return buf;
-}
-
-/** 从上游响应取正文：兼容 OpenAI / Anthropic / 部分中转站的非标准结构 */
-function extractContent(data, protocol) {
-  if (protocol === 'anthropic') {
-    if (Array.isArray(data.content) && typeof data.content[0]?.text === 'string') {
-      return data.content[0].text;
-    }
-    return '';
-  }
-  const c = data.choices?.[0]?.message?.content;
-  if (typeof c === 'string') return c;
-  if (Array.isArray(c)) return c.map(x => (typeof x?.text === 'string' ? x.text : '')).join('');
-  if (typeof data.content === 'string') return data.content;
-  if (typeof data.text === 'string') return data.text;
-  return '';
-}
-
-/** 上游错误码 → 客户端错误码（不把上游原文透传，避免泄露账号与 Key 信息） */
-function mapUpstreamError(status) {
-  if (status === 401 || status === 403) return { status: 502, error: 'upstream_unauthorized' };
-  if (status === 404) return { status: 502, error: 'upstream_not_found' };
-  if (status === 402) return { status: 503, error: 'upstream_quota_exceeded' };
-  if (status === 429) return { status: 429, error: 'upstream_rate_limited' };
-  if (status >= 500) return { status: 502, error: 'upstream_error' };
-  return { status: 502, error: 'upstream_rejected' };
 }
 
 // 审计：只记「谁在何时做了什么」，绝不记内容与 Key

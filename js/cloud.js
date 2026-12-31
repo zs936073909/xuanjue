@@ -195,7 +195,8 @@
 
     // 默认 30s 超时：调用方自带 signal（如 AI 对话的 60/240s 计时器）时尊重其节奏，
     // 其余同步/注册/配额请求不能被网络卡死永久挂起。
-    const timeoutMs = opts.timeoutMs || (opts.signal ? 0 : 30000);
+    // 认证类接口默认放宽到 65s：Render 免费实例冷启动常需 20–50 秒，20–30s 就 abort 会把建号/登录卡死在第一步
+    const timeoutMs = opts.timeoutMs || (opts.signal ? 0 : (path.indexOf('/v1/auth/') === 0 ? 65000 : 30000));
     let timer = null;
     let ac = null;
     let sig = opts.signal || null;
@@ -279,11 +280,29 @@
     const e1 = checkToken(token); if (e1) throw new Error(e1);
     const e2 = checkRecovery(recovery); if (e2) throw new Error(e2);
     state.status = 'busy';
+    const body = { token: token.trim(), recovery: recovery, deviceName: state.deviceName };
     try {
-      const r = await req('/v1/auth/register', {
-        method: 'POST',
-        body: { token: token.trim(), recovery: recovery, deviceName: state.deviceName }
-      }, false);
+      let r;
+      try {
+        r = await req('/v1/auth/register', { method: 'POST', body }, false);
+      } catch (e1) {
+        // 首次请求超时/5xx：可能已在服务端建号成功但响应丢了 —— 退避 1.5s 后重试一次；
+        // 若返回 token_taken 或 refresh 后连接恢复，走 unlock 把同一 token 的会话领回来，不重复建号也不卡死。
+        const transient = e1 && (e1.status === 0 || (e1.status >= 500 && e1.status <= 599));
+        const taken = e1 && e1.status === 409 && e1.body && e1.body.error === 'token_taken';
+        if (!transient && !taken) throw e1;
+        if (transient) {
+          await new Promise(res => setTimeout(res, 1500));
+          try {
+            r = await req('/v1/auth/register', { method: 'POST', body }, false);
+          } catch (e2) {
+            if (e2 && e2.status === 409 && e2.body && e2.body.error === 'token_taken') return await unlock(token);
+            throw e2;
+          }
+        } else {
+          return await unlock(token);
+        }
+      }
       state.userId = r.userId;
       state.access = r.access;
       state.refresh = r.refresh;

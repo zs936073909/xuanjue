@@ -86,6 +86,23 @@ export function pickSiteKey(siteKey) {
   return list[i];
 }
 
+/**
+ * 返回 AI_SITE_KEY 里全部可用凭证（供候选池全量兜底）。
+ * 旧实现每次请求只轮询取 1 把（pickSiteKey），一旦这把欠费/失效，同次请求内其它 `|` 分隔的站长 Key 永远轮不到。
+ */
+export function allSiteCredentials(siteKey) {
+  if (!siteKey || !siteKey.configured || !Array.isArray(siteKey.keys)) return [];
+  return siteKey.keys.map(k => ({
+    source: 'site',
+    protocol: k.protocol,
+    baseUrl: k.baseUrl,
+    model: k.model,
+    apiKey: k.apiKey,
+    keyId: null,
+    providerSlug: null
+  }));
+}
+
 /** 该用哪把 Key：优先站长内置，其次用户自存 */
 export function resolveCredential(siteKey, userCfg, decryptedUserKey) {
   const site = pickSiteKey(siteKey);

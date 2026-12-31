@@ -463,6 +463,7 @@
           <thead><tr><th>厂商</th><th>标签</th><th>Key</th><th>状态</th><th>连续失败</th><th>最近成功</th><th></th></tr></thead>
           <tbody id="keyRows"></tbody>
         </table>
+        <pre id="poolTestOut" class="hidden" style="margin:0;padding:12px 16px;border-top:1px solid var(--line);white-space:pre-wrap;word-break:break-all;font-size:12px;line-height:1.6;max-height:280px;overflow:auto"></pre>
         <div style="padding:14px 16px;border-top:1px solid var(--line)">
           <div class="form-grid">
             <div><label>厂商</label><select id="kProvider"></select></div>
@@ -590,6 +591,7 @@ async function api(path, opts = {}) {
   if (!res.ok) {
     const err = new Error((data && data.error) || ('http_' + res.status));
     err.status = res.status;
+    err.data = data;
     throw err;
   }
   return data;
@@ -1217,13 +1219,49 @@ $('#view-pool').addEventListener('click', async (e) => {
 });
 
 // ---------- 试跑 ----------
+const REASON_CN = {
+  quota: '账户欠费/额度用尽（换 Key 或充值）',
+  rate_limit: '触发限流/并发上限（稍后或换厂商）',
+  overload: '上游引擎过载',
+  auth: 'Key 无效或无权限（检查 Key 是否填错）',
+  model_missing: '模型名不存在/已下线/未开通（用「发现模型」核对）',
+  context_length: '超出模型上下文长度',
+  timeout: '上游响应超时（非 Key 问题）',
+  network: '网络不可达（非 Key 问题）',
+  server: '上游服务 5xx 故障',
+  param: '请求参数不兼容',
+  empty: '上游返回空正文',
+  reasoning_budget: '推理 token 预算不足',
+  bad_shape: '上游返回格式异常',
+  skip: '协议不支持该消息类型'
+};
+function renderPoolTest(tried, okText) {
+  const box = $('#poolTestOut');
+  if (!box) return;
+  box.classList.remove('hidden');
+  const lines = [];
+  if (okText) lines.push(okText);
+  for (const t of (tried || [])) {
+    if (t.status === 'ok') {
+      lines.push(`✔ ${t.provider} / ${t.model} (${t.key_hint || ''}) ${t.latency_ms}ms`);
+    } else {
+      const why = REASON_CN[t.reason] || t.reason || '';
+      lines.push(`✘ ${t.provider || '-'} / ${t.model || '-'} (${t.key_hint || ''}) ${t.status} ${t.latency_ms}ms\n    ${why}${t.provider_code ? ' [code=' + t.provider_code + ']' : ''}${t.error ? '：' + t.error : ''}`);
+    }
+  }
+  box.textContent = lines.join('\n') || '无候选';
+}
 async function poolTest() {
-  toast('试跑中…');
+  toast('试跑中（自动顺移候选，最长约 1 分钟）…');
   try {
     const r = await api('/v1/admin/ai/test', { method: 'POST', body: { tier: 'mid' } });
     toast(`试跑成功：${r.provider} / ${r.model} 回答「${r.sample.slice(0, 30)}」`);
+    renderPoolTest(r.tried, `成功：${r.provider} / ${r.model} 回答「${r.sample.slice(0, 40)}」`);
+    loadPool();
   } catch (e) {
-    toast('试跑失败：' + e.message + '（检查 Key 与网络）');
+    toast('试跑失败：' + e.message + '（下方查看每个候选的具体原因）');
+    renderPoolTest(e.data && e.data.tried, '全部候选失败（' + e.message + '）：');
+    loadPool();
   }
 }
 $('#poolTest').addEventListener('click', poolTest);

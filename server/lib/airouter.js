@@ -16,14 +16,17 @@ import { q } from './db.js';
 import { contentText } from './validate.js';
 import { supportsVideo } from './aicapability.js';
 import { decryptKeyRow } from './aikey.js';
+import { classifyUpstreamLegacy } from './aierror.js';
 
 const ADJACENT = {
   easy: ['easy', 'mid', 'hard'],
   mid: ['mid', 'easy', 'hard'],
   hard: ['hard', 'mid', 'easy']
 };
-// 一次请求最多尝试几个候选：既给足降级余地，又不让用户的等待无限拉长
-const MAX_ATTEMPTS = 4;
+// 后台试跑等场景的候选数软上限；用户对话主循环改为「总时间预算 + 总调用次数上限」驱动，
+// 不再被硬编码的 4 次截断（以前池子里 4 个坏候选就会把 AI_SITE_KEY / 用户 Key 兜底全部挡在门外）。
+const MAX_ATTEMPTS = Number(process.env.AI_MAX_CANDIDATES) || 16;
+const MAX_POOL_CANDIDATES = Number(process.env.AI_MAX_POOL_CANDIDATES) || 64;
 
 // ---------- 难度判定 ----------
 
@@ -127,46 +130,55 @@ async function loadPoolRows() {
 }
 
 export async function buildCandidates(tier, opts) {
-  const want = ADJACENT[tier] || ADJACENT.mid;
   const rowsAll = await loadPoolRows();
   if (!rowsAll.length) return [];
-  const r = { rowCount: rowsAll.length, rows: rowsAll };
+  return orderCandidateRows(rowsAll, tier, opts);
+}
 
-  // 只用 active 的 Key。但一把 active 的都不剩时（全池被熔断），把 suspect 的捡回来当最后兜底：
-  // 否则上游抽风 → Key 全被撤 → 池子空了 → 用户看到「没配置 AI」，而真相是「上游在报错」。
-  // 兜底只取 suspect（管理员手动停用的 disabled 不捡），且只在真的没 active 时才生效。
-  let rows = r.rows.filter(x => x.key_status === 'active');
-  if (!rows.length) rows = r.rows.filter(x => x.key_status === 'suspect');
+/**
+ * 纯函数：把模型池原始行编排成跨厂商优先交错的候选序列（不碰数据库，便于单测）。
+ *
+ * 关键改进：旧实现先把厂商 A 的所有模型 + 所有备用 Key 排完，再排厂商 B ——
+ * 一旦厂商 A 有 3 个失效模型，前 4 次尝试全耗在 A 家，永远轮不到健康的厂商 B！
+ * 现在每个档位内按「厂商交错（round-robin）」出模型，每个模型先出主 Key：
+ *   [甲-模型1, 乙-模型1, 丙-模型1, 甲-模型2, ..., 备用 Key 们]
+ * 保证前 N 次尝试覆盖尽可能多的独立厂商与独立模型。
+ *
+ * @param {Array} rowsAll loadPoolRows 的原始行（含密文 key 字段）
+ * @param {string} tier 目标档位
+ * @param {{video?:boolean, decryptRow?:Function, rotate?:boolean}} [opts]
+ */
+export function orderCandidateRows(rowsAll, tier, opts = {}) {
+  const want = ADJACENT[tier] || ADJACENT.mid;
+  if (!Array.isArray(rowsAll) || !rowsAll.length) return [];
+  const decryptRow = opts.decryptRow || decryptKeyRow;
 
-  // Key 明文只在这一刻解密一次，出了这个函数就只在出站请求的内存里活着。
-  // 解不开的行（主密钥被换过 / 迁移没跑）直接踢出候选：宁可少一家，也不能把 null 当 Bearer 发出去。
+  // 只用 active 的 Key；全池没有 active 时才捡回 suspect 兜底（disabled 永不捡）
+  let rows = rowsAll.filter(x => x.key_status === 'active');
+  if (!rows.length) rows = rowsAll.filter(x => x.key_status === 'suspect');
+
   const usable = [];
   for (const row of rows) {
-    const apiKey = decryptKeyRow(row);
+    const apiKey = row.apiKey || decryptRow(row);
     if (!apiKey) continue;
     usable.push({ ...row, apiKey });
   }
-  rows = usable;
+  rows = (opts.video) ? usable.filter(x => supportsVideo(x.model)) : usable;
+  if (!rows.length) return [];
 
-  // 视频请求：先按模型能力过滤，再进档位分组
-  const rows0 = (opts && opts.video) ? rows.filter(x => supportsVideo(x.model)) : rows;
-  if (!rows0.length) return [];
-
-  // 1) 按档位分组
   const byTier = new Map();
-  for (const row of rows0) {
+  for (const row of rows) {
     if (!byTier.has(row.tier)) byTier.set(row.tier, []);
     byTier.get(row.tier).push(row);
   }
 
   const out = [];
   for (const t of want) {
-    const rows = byTier.get(t);
-    if (!rows || !rows.length) continue;
+    const tRows = byTier.get(t);
+    if (!tRows || !tRows.length) continue;
 
-    // 2) 厂商维度聚合：每个厂商在本档位的最小 priority 决定它的批次
     const bySlug = new Map();
-    for (const row of rows) {
+    for (const row of tRows) {
       if (!bySlug.has(row.slug)) bySlug.set(row.slug, []);
       bySlug.get(row.slug).push(row);
     }
@@ -177,43 +189,53 @@ export async function buildCandidates(tier, opts) {
     }));
     provs.sort((a, b) => a.best - b.best || (a.slug < b.slug ? -1 : 1));
 
-    // 3) 同 best priority 的厂商一组，组内轮转；不同 priority 严格按 priority
-    const ordered = [];
+    const orderedProvs = [];
     for (let i = 0; i < provs.length; ) {
       let j = i;
       while (j < provs.length && provs[j].best === provs[i].best) j++;
       const group = provs.slice(i, j);
-      ordered.push(...(group.length > 1 ? rotate(group) : group));
+      orderedProvs.push(...(group.length > 1 && opts.rotate !== false ? rotate(group) : group));
       i = j;
     }
 
-    // 4) 每个厂商：priority 小的模型在前；每模型先主 Key 后备用 Key（容灾顺移）
-    for (const prov of ordered) {
+    // 每个厂商内部：按 priority 排模型，每个模型的 keyRows 按入库顺序（主 Key 在前）
+    const provModels = orderedProvs.map(prov => {
       const perModel = new Map();
       const sorted = [...prov.list].sort((a, b) => Number(a.priority) - Number(b.priority));
       for (const row of sorted) {
         if (!perModel.has(row.model_id)) perModel.set(row.model_id, []);
         perModel.get(row.model_id).push(row);
       }
-      for (const [modelId, list] of perModel) {
-        for (const row of list) {
-          out.push({
-            tier: row.tier,
-            providerSlug: row.slug,
-            protocol: row.protocol,
-            baseUrl: row.base_url,
-            model: row.model,
-            modelId,
-            keyId: row.key_id,
-            apiKey: row.apiKey
-          });
-        }
+      return [...perModel.entries()].map(([modelId, list]) => ({ modelId, list }));
+    });
+
+    const toCand = (row, modelId) => ({
+      tier: row.tier,
+      providerSlug: row.slug,
+      protocol: row.protocol,
+      baseUrl: row.base_url,
+      model: row.model,
+      modelId,
+      keyId: row.key_id,
+      apiKey: row.apiKey
+    });
+
+    // 第 1 轮各厂商模型 1（主 Key），第 2 轮各厂商模型 2……备用 Key 统一放该档位末尾
+    const backupRows = [];
+    const maxModels = Math.max(0, ...provModels.map(arr => arr.length));
+    for (let rIdx = 0; rIdx < maxModels; rIdx++) {
+      for (const models of provModels) {
+        const entry = models[rIdx];
+        if (!entry) continue;
+        const [primary, ...spares] = entry.list;
+        out.push(toCand(primary, entry.modelId));
+        for (const sp of spares) backupRows.push(toCand(sp, entry.modelId));
       }
     }
+    out.push(...backupRows);
   }
 
-  // 只保留前 MAX_ATTEMPTS*2 个（够降级用，也避免一次查询返回巨量 Key 明文驻留内存）
-  return out.slice(0, MAX_ATTEMPTS * 2);
+  return out.slice(0, MAX_POOL_CANDIDATES);
 }
 
 export function maxAttempts() {
@@ -275,18 +297,6 @@ export async function logRouting(entry) {
 }
 
 /** 上游错误码 → 路由日志状态 + 是否值得换下一个候选 + 该不该记这笔账到 Key 头上 */
-export function classifyUpstream(status) {
-  if (status === 401 || status === 403) return { status: 'upstream_unauthorized', retry: true, keyBad: true };
-  // 402 欠费/额度用尽：Key 本身有效（还能拉模型列表），但账户没钱；换其他厂商/候选尝试，不冤枉 Key。
-  if (status === 402) return { status: 'upstream_quota_exceeded', retry: true, keyBad: false };
-  if (status === 429) return { status: 'rate_limited', retry: true, keyBad: false };
-  // 404 是「模型名 / 路径不对」，不是 Key 的问题：同一家的所有 Key 都会一样错。
-  // 把它算到 Key 头上会造成雪崩 —— 改一次模型名 → 全池 404 → 连续 3 次 → 所有 Key 被熔断
-  // → 候选池空了 → 用户永远调不通，还以为「没配 AI」。这是 stepfun 那次故障的真凶。
-  if (status === 404) return { status: 'upstream_not_found', retry: true, keyBad: false };
-  // 5xx 是上游自己在抽风（网关挂了/服务过载），Key 本身多半是好的；但这条链路连续出错
-  // 就该先把 Key 撤下来，别让每次提问都先撞同一口井（撤下来后仍可被兜底路径重试并自愈）。
-  if (status >= 500) return { status: 'upstream_error', retry: true, keyBad: true };
-  // 其余 4xx：请求本身不合法（参数/模型名写错），换谁都一样，不该牵连 Key。
-  return { status: 'upstream_rejected', retry: false, keyBad: false };
+export function classifyUpstream(status, bodyText = '', retryAfter = null) {
+  return classifyUpstreamLegacy(status, bodyText, retryAfter);
 }

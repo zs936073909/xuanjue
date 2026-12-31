@@ -479,7 +479,7 @@
       const status=e&&e.status;
       return{available:false,reason:code||status||'unreachable'};
     }
-    const available=!!(data&&data.configured);
+    const available=!!(data&&(data.usable!==undefined?data.usable:(data.configured||data.pool_available)));
     _proxyCfg={ts:Date.now(),data:Object.assign({available},data||{})};
     return _proxyCfg.data;
   }
@@ -559,7 +559,7 @@
     const isVideo=scene==='video'||hasVideoPart(messages);
     const timeoutSec=isVideo
       ?Math.max(120,Math.min(300,Number(cfg.aiTimeout)||240))
-      :Math.max(30,Math.min(90,Number(cfg.aiTimeout)||60));
+      :Math.max(30,Math.min(120,Number(cfg.aiTimeout)||100));
     let timer=null;
     let ac=null;
     try{
